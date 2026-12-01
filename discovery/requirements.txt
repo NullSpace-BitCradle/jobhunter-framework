@@ -1,7 +1,7 @@
 # Compatible-release ranges: pick up bug fixes, stop before the next major.
 requests~=2.34
 PyYAML~=6.0
-# JobSpy 1.4.x is verified against the scanner (single `location` column,
+# JobSpy 1.4.x-1.5.x is verified against the scanner (single `location` column,
 # `date_posted` as datetime.date). <2 because 2.0 removes the deprecated
 # linkedin_fetch_description argument the scanner still passes.
 python-jobspy>=1.5.0,<2
