@@ -187,3 +187,41 @@ class TestComparisonConsistency:
         )
         tracker_after_apply = normalize_url("https://boards.greenhouse.io/foocorp/jobs/5555")
         assert jobspy_result == tracker_after_apply
+
+
+class TestDetectAtsHardening:
+    def test_lever_url_with_query_string_is_detected(self):
+        assert detect_ats_from_url("https://jobs.lever.co/acme?utm_source=x") == ("lever", "acme")
+
+    def test_greenhouse_api_url_is_detected(self):
+        assert detect_ats_from_url("https://boards-api.greenhouse.io/v1/boards/acme/jobs") == ("greenhouse", "acme")
+
+    def test_trailing_slash_and_fragment(self):
+        assert detect_ats_from_url("https://jobs.ashbyhq.com/acme/#roles") == ("ashby", "acme")
+
+    @pytest.mark.parametrize("url", [
+        "http://jobs.lever.co/acme",                       # not https
+        "https://evil.example/jobs.lever.co/acme",         # ATS name only in the path
+        "https://jobs.lever.co.evil.example/acme",         # look-alike host suffix
+        "https://evil-jobs.lever.co/acme",                 # look-alike host prefix
+        "https://jobs.lever.co@evil.example/acme",         # userinfo trick
+        "https://jobs.lever.co:8443/acme",                 # explicit port
+        "https://evil.example/?next=https://jobs.lever.co/acme",
+    ])
+    def test_non_exact_hosts_are_rejected(self, url):
+        assert detect_ats_from_url(url) is None
+
+    @pytest.mark.parametrize("slug", ["..", ".", "a.b", "a%2Fb", "%2e%2e", "ac me", "acme%0Aevil", "a:b"])
+    def test_unsafe_slugs_are_rejected(self, slug):
+        assert detect_ats_from_url(f"https://jobs.lever.co/{slug}") is None
+        assert detect_ats_from_url(f"https://boards.greenhouse.io/{slug}/jobs/1") is None
+
+    def test_slug_charset_allowlist(self):
+        assert detect_ats_from_url("https://jobs.lever.co/Acme_Corp-2") == ("lever", "Acme_Corp-2")
+
+    def test_ats_internal_path_segments_are_not_slugs(self):
+        assert detect_ats_from_url("https://boards.greenhouse.io/embed/job_app?for=acme") is None
+
+    def test_canonical_url_ignores_unsafe_ats_candidate(self):
+        li = "https://www.linkedin.com/jobs/view/123"
+        assert canonical_url(li, ["https://jobs.lever.co/../x"]) == li

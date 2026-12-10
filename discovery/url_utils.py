@@ -28,39 +28,73 @@ from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 # Order matters: more-specific patterns (api.*) come before general (jobs.*).
 # ---------------------------------------------------------------------------
 
-_ATS_URL_PATTERNS: list[tuple[re.Pattern, str]] = [
+#
+# Each entry is (exact https host, ats name, path regex). The regex is matched
+# against the URL *path* only (never the host or query string) and its single
+# group captures the slug. Hosts are compared exactly, so
+# `https://evil.example/jobs.lever.co/acme` and `https://jobs.lever.co.evil.example/acme`
+# do not match.
+_ATS_HOSTS: list[tuple[str, str, re.Pattern]] = [
     # Greenhouse: boards.greenhouse.io/foo, job-boards.greenhouse.io/foo,
     # boards-api.greenhouse.io/v1/boards/foo
-    (re.compile(r"(?:job-)?boards(?:-api)?\.greenhouse\.io/(?:v\d+/boards/)?([a-zA-Z0-9_.-]+?)(?:/|$)"), "greenhouse"),
+    ("boards.greenhouse.io", "greenhouse", re.compile(r"/(?:v\d+/boards/)?([^/]+)")),
+    ("job-boards.greenhouse.io", "greenhouse", re.compile(r"/(?:v\d+/boards/)?([^/]+)")),
+    ("boards-api.greenhouse.io", "greenhouse", re.compile(r"/(?:v\d+/boards/)?([^/]+)")),
     # Lever
-    (re.compile(r"api\.lever\.co/v\d+/postings/([a-zA-Z0-9_.-]+?)(?:/|$)"), "lever"),
-    (re.compile(r"jobs\.lever\.co/([a-zA-Z0-9_.-]+?)(?:/|$)"), "lever"),
+    ("api.lever.co", "lever", re.compile(r"/v\d+/postings/([^/]+)")),
+    ("jobs.lever.co", "lever", re.compile(r"/([^/]+)")),
     # Ashby
-    (re.compile(r"api\.ashbyhq\.com/posting-api/job-board/([a-zA-Z0-9_.-]+?)(?:/|$)"), "ashby"),
-    (re.compile(r"jobs\.ashbyhq\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "ashby"),
+    ("api.ashbyhq.com", "ashby", re.compile(r"/posting-api/job-board/([^/]+)")),
+    ("jobs.ashbyhq.com", "ashby", re.compile(r"/([^/]+)")),
     # SmartRecruiters
-    (re.compile(r"api\.smartrecruiters\.com/v\d+/companies/([a-zA-Z0-9_.-]+?)(?:/|$)"), "smartrecruiters"),
-    (re.compile(r"jobs\.smartrecruiters\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "smartrecruiters"),
+    ("api.smartrecruiters.com", "smartrecruiters", re.compile(r"/v\d+/companies/([^/]+)")),
+    ("jobs.smartrecruiters.com", "smartrecruiters", re.compile(r"/([^/]+)")),
     # Workable
-    (re.compile(r"apply\.workable\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "workable"),
+    ("apply.workable.com", "workable", re.compile(r"/([^/]+)")),
 ]
 
 # Slugs that look like path segments of the ATS itself, not company slugs.
 # Filter these out to avoid false positives.
 _SLUG_FALSE_POSITIVES = {"embed", "v1", "v2", "api", "boards", "jobs", "postings"}
 
+# A slug or posting id is spliced into API URLs and written into digests and
+# YAML snippets, so only this character set is ever accepted. It rules out
+# "..", "." and anything with separators, whitespace or control characters.
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def is_safe_ats_id(value: object) -> bool:
+    """True when `value` is a str made only of letters, digits, '_' and '-'."""
+    return isinstance(value, str) and _SAFE_ID_RE.fullmatch(value) is not None
+
 
 def detect_ats_from_url(url: Optional[str]) -> Optional[tuple[str, str]]:
-    """Return (ats_name, slug) if URL matches a known ATS pattern, else None."""
-    if not url:
+    """Return (ats_name, slug) if URL is an https URL on a known ATS host, else None.
+
+    The URL is parsed (not regex-searched), so query strings such as
+    `?utm_source=x` and trailing slashes are fine, while look-alike hosts,
+    userinfo/port tricks, plain http, `..` slugs and odd characters are rejected.
+    """
+    if not url or not isinstance(url, str):
         return None
-    for pattern, ats in _ATS_URL_PATTERNS:
-        m = pattern.search(url)
-        if m:
-            slug = m.group(1)
-            if slug in _SLUG_FALSE_POSITIVES:
-                continue
-            return ats, slug
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    # netloc must be exactly the host: no userinfo, no port.
+    host = parsed.netloc.lower()
+    for ats_host, ats, path_re in _ATS_HOSTS:
+        if host != ats_host:
+            continue
+        m = path_re.match(parsed.path)
+        if not m:
+            continue
+        slug = m.group(1)
+        if slug in _SLUG_FALSE_POSITIVES or not is_safe_ats_id(slug):
+            continue
+        return ats, slug
     return None
 
 

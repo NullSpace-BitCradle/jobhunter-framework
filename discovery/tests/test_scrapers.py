@@ -544,3 +544,151 @@ class TestTimeoutOverride:
         with patch.object(scraper, "_throttled_get", side_effect=capture):
             scraper.fetch_jobs(*COMPANY)
         assert captured.get("timeout") == 20
+
+
+# ---------------------------------------------------------------------------
+# Malformed-record robustness: one bad record never aborts the scan
+# ---------------------------------------------------------------------------
+
+_BAD_RECORDS = [None, 42, "oops", [], {"id": None}, {"id": {"nested": 1}, "title": 7}]
+
+
+class TestMalformedRecords:
+    def test_greenhouse_null_item_does_not_abort(self):
+        scraper = GreenhouseScraper()
+        data = {"jobs": [None, *_BAD_RECORDS,
+                         {"id": 7, "title": 99, "location": "Remote", "absolute_url": 5},
+                         GREENHOUSE_RESPONSE["jobs"][0]]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        ids = [j.id for j in jobs]
+        assert "greenhouse:testco:12345" in ids       # the good record survives
+        assert all(isinstance(j.title, str) and isinstance(j.url, str) for j in jobs)
+
+    @pytest.mark.parametrize("payload", [None, [], "x", 3, {"jobs": "nope"}, {"jobs": {"a": 1}}])
+    def test_greenhouse_odd_top_level_shapes_return_empty(self, payload):
+        scraper = GreenhouseScraper()
+        with _patch_session(scraper, return_value=_mock_response(json_data=payload)):
+            assert scraper.fetch_jobs(*COMPANY) == []
+
+    def test_lever_bad_items_skipped(self):
+        scraper = LeverScraper()
+        data = [None, 5, "x", {"id": "a1", "text": 12, "categories": "bad", "hostedUrl": 3},
+                LEVER_RESPONSE[0]]
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert LEVER_RESPONSE[0]["id"] in [j.id.split(":", 2)[2] for j in jobs]
+
+    def test_ashby_bad_items_skipped(self):
+        scraper = AshbyScraper()
+        data = {"jobs": [None, 5, {"title": 9, "jobUrl": 3, "address": "x"},
+                         ASHBY_RESPONSE["jobs"][0]]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert len(jobs) == 1
+
+    @pytest.mark.parametrize("payload", [None, [], "x"])
+    def test_ashby_non_dict_payload(self, payload):
+        scraper = AshbyScraper()
+        with _patch_session(scraper, return_value=_mock_response(json_data=payload)):
+            assert scraper.fetch_jobs(*COMPANY) == []
+
+    def test_workable_bad_items_skipped(self):
+        scraper = WorkableScraper()
+        data = {"jobs": [None, 5, {"id": "w1", "title": 3, "city": 4, "shortcode": ["x"]},
+                         WORKABLE_RESPONSE["jobs"][0]]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert len(jobs) >= 1
+        assert all(isinstance(j.location, str) for j in jobs)
+
+    def test_smartrecruiters_bad_items_skipped(self):
+        scraper = SmartRecruitersScraper()
+        data = {"totalFound": 4, "content": [None, 5, {"id": "ok-1", "name": 8, "location": []},
+                                             SMARTRECRUITERS_RESPONSE["content"][0]]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert "smartrecruiters:testco:sr-001" in [j.id for j in jobs]
+        assert "smartrecruiters:testco:ok-1" in [j.id for j in jobs]
+
+    def test_malformed_records_are_reported_once(self, caplog):
+        scraper = GreenhouseScraper()
+        data = {"jobs": [None, 1, 2, GREENHOUSE_RESPONSE["jobs"][0]]}
+        with caplog.at_level("WARNING"):
+            with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+                scraper.fetch_jobs(*COMPANY)
+        assert [r.getMessage() for r in caplog.records if "malformed" in r.getMessage()] == [
+            "Test Company: skipped 3 malformed Greenhouse record(s)"]
+
+
+class TestSmartRecruitersIdValidation:
+    @pytest.mark.parametrize("bad_id", ["../../admin", "a/b", "a?b=1", "a b", "id\nSecond", "a#b", "..", "%2e%2e"])
+    def test_unsafe_api_ids_are_skipped_not_interpolated(self, bad_id):
+        scraper = SmartRecruitersScraper()
+        data = {"totalFound": 2, "content": [
+            {"id": bad_id, "name": "Evil"},
+            SMARTRECRUITERS_RESPONSE["content"][0]]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert [j.id for j in jobs] == ["smartrecruiters:testco:sr-001"]
+
+    def test_numeric_ids_are_accepted(self):
+        scraper = SmartRecruitersScraper()
+        data = {"totalFound": 1, "content": [{"id": 7439990000123, "name": "Eng"}]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert jobs[0].url == "https://jobs.smartrecruiters.com/testco/7439990000123"
+
+    def test_enrich_refuses_unsafe_id(self):
+        scraper = SmartRecruitersScraper()
+        j = Job(id="smartrecruiters:testco:../../x", company="C", company_slug="testco",
+                company_tier="t", title="t", location="", remote=None, url="", posted_at=None,
+                description_text="", raw={"description_pending": True})
+        with _patch_session(scraper, return_value=_mock_response(json_data={})) as get:
+            assert scraper.enrich_job(j) is False
+        assert get.call_count == 0
+
+
+class TestSmartRecruitersRetryFlag:
+    @staticmethod
+    def _pending_job(scraper):
+        with _patch_session(scraper, return_value=_mock_response(json_data=SMARTRECRUITERS_RESPONSE)):
+            return scraper.fetch_jobs(*COMPANY)[0]
+
+    @pytest.mark.parametrize("kwargs", [
+        {"side_effect": requests.ReadTimeout("t")},
+        {"return_value": _mock_response(503)},
+        {"return_value": _mock_response(429)},
+    ])
+    def test_transient_failures_set_retry_flag(self, kwargs):
+        scraper = SmartRecruitersScraper()
+        j = self._pending_job(scraper)
+        with _patch_session(scraper, **kwargs):
+            assert scraper.enrich_job(j) is False
+        assert j.raw["description_retry"] is True
+        assert j.raw["description_pending"] is True
+
+    def test_non_json_sets_retry_flag(self):
+        scraper = SmartRecruitersScraper()
+        j = self._pending_job(scraper)
+        bad = _mock_response(200)
+        bad.json.side_effect = ValueError("no json")
+        with _patch_session(scraper, return_value=bad):
+            assert scraper.enrich_job(j) is False
+        assert j.raw["description_retry"] is True
+
+    def test_permanent_miss_does_not_set_retry_flag(self):
+        scraper = SmartRecruitersScraper()
+        j = self._pending_job(scraper)
+        with _patch_session(scraper, return_value=_mock_response(404)):
+            assert scraper.enrich_job(j) is False
+        assert j.raw["description_retry"] is False
+
+    def test_success_clears_retry_flag(self):
+        scraper = SmartRecruitersScraper()
+        j = self._pending_job(scraper)
+        with _patch_session(scraper, side_effect=requests.ReadTimeout("t")):
+            scraper.enrich_job(j)
+        with _patch_session(scraper, return_value=_mock_response(json_data=SMARTRECRUITERS_DETAIL)):
+            assert scraper.enrich_job(j) is True
+        assert j.raw["description_retry"] is False
