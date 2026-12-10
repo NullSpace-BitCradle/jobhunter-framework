@@ -12,7 +12,7 @@ from typing import Optional
 import requests
 
 from .base import (
-    RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field,
+    GONE_FLAG, RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field,
 )
 from url_utils import is_safe_ats_id
 
@@ -28,6 +28,22 @@ _DESCRIPTION_SECTIONS = ("companyDescription", "jobDescription", "qualifications
 # a WAF/rate-limit 403, and the transient 429/5xx set. 404 (posting gone) and
 # other 4xx are permanent.
 _RETRYABLE_DETAIL_STATUS = frozenset({403, 408, *RETRYABLE_STATUS})
+
+
+# The sections that describe the ROLE. `companyDescription` is boilerplate
+# ("About Acme"), so a jobAd carrying only that has not given us the part the
+# clearance / certification filters read.
+_ROLE_SECTIONS = ("jobDescription", "qualifications", "additionalInformation")
+
+
+def _has_role_section(job_ad: object) -> bool:
+    sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
+    if not isinstance(sections, dict):
+        return False
+    return any(
+        isinstance(sections.get(key), dict) and bool(sections[key].get("text"))
+        for key in _ROLE_SECTIONS
+    )
 
 
 def _description_from_job_ad(job_ad: dict) -> str:
@@ -130,8 +146,15 @@ class SmartRecruitersScraper(Scraper):
             # filters (one extra request per such job, not per posting).
             # A missing, empty (`"jobAd": {}`) or section-less jobAd gives no text
             # either, so the flag follows the description, not the key.
-            description = _description_from_job_ad(j.get("jobAd"))
-            raw = j if description else {**j, "description_pending": True}
+            # A jobAd with only `companyDescription` ("About Acme") has not given
+            # us the role text the filters read: treat it as no description so
+            # main fetches the detail page.
+            if _has_role_section(j.get("jobAd")):
+                description = _description_from_job_ad(j.get("jobAd"))
+                raw = j
+            else:
+                description = ""
+                raw = {**j, "description_pending": True}
 
             remote: Optional[bool] = location_obj.get("remote") if isinstance(location_obj.get("remote"), bool) else None
             if remote is None and "remote" in location.lower():
@@ -186,6 +209,8 @@ class SmartRecruitersScraper(Scraper):
         if not resp.ok:
             logger.warning("%s: SmartRecruiters detail returned %s for %s", job.company, resp.status_code, parts[2])
             self._mark_retry(job, resp.status_code in _RETRYABLE_DETAIL_STATUS)
+            if resp.status_code in (404, 410):
+                job.raw = {**(job.raw or {}), GONE_FLAG: True}
             return False
         try:
             detail = resp.json()

@@ -142,65 +142,65 @@ def _geo_tokens(location: str | None) -> frozenset[str]:
     )
 
 
-def _is_remote(job: Job) -> bool:
-    """True when the posting is remote and not hybrid.
+def is_remote_posting(job: Job) -> bool:
+    """The ONE remote predicate. The location filter (`main.match_location`,
+    `explain_match_rejection`) and cross-source dedup both call it, so dedup
+    can never treat two copies as interchangeable on a work mode the filter
+    reads differently. "Hybrid" is not special-cased: the filter does not."""
+    return job.remote is True or "remote" in (job.location or "").lower()
 
-    Location text wins over the `remote` flag: "(Hybrid)" overrides a True
-    flag, and a bare False flag does not hide a "Remote" in the text.
+
+def _board_copy_is_covered(ats: Job, board: Job) -> bool:
+    """True only when `board` is clearly the same posting as `ats`.
+
+    Dropping the board copy is safe only if the ATS copy passes every filter
+    the board copy would, so the test errs toward keeping both (`main` later
+    collapses matched variants of one company + title, so over-keeping costs
+    nothing):
+
+    * the remote predicate must agree;
+    * the normalized location sets must be EQUAL, or the board's set must be a
+      proper subset of the ATS copy's ("Remote - US" board under a
+      "Remote - US / UK" ATS copy). A board copy naming ANY place the ATS copy
+      does not ("Remote - US / UK" vs "Remote - UK", "Austin" vs "San
+      Francisco", "Toronto, CA" vs "San Francisco, CA") is kept;
+    * a place-less board copy ("Remote") is covered only by a place-less ATS
+      copy, and a board set made only of ambiguous two-letter codes ("CA")
+      is covered only by an equal set.
     """
-    loc = (job.location or "").lower()
-    if "hybrid" in loc:
-        return False
-    if "remote" in loc:
-        return True
-    return job.remote is True
-
-
-def _geography_overlaps(ga: frozenset[str], gb: frozenset[str]) -> bool:
-    shared = ga & gb
-    if shared & _COUNTRY_TOKENS:
-        return True
-    # A shared two-letter code ("CA", "DE", "IL", "CO") is ambiguous between a US
-    # state and a country. It only counts when neither side names a country the
-    # other does not: "Toronto, CA" vs "Remote, CA, USA" share "CA" but are not
-    # the same place.
-    countries_a, countries_b = ga & _COUNTRY_TOKENS, gb & _COUNTRY_TOKENS
-    conflict = countries_a != countries_b
-    return any(len(t) > 2 or not conflict for t in shared)
-
-
-def _locations_compatible(ats: Job, board: Job) -> bool:
-    """True when the board posting could be the ATS posting's twin.
-
-    Dropping the board copy is only safe when the ATS copy would pass the same
-    filters, so the test errs toward keeping both (`main` later collapses
-    matched variants):
-
-    * remote vs on-site/hybrid is never the same posting;
-    * an ATS copy with no place cannot vouch for a board copy that has one
-      ("Remote" ATS vs "Remote, US" board: the board copy may be the only one
-      that satisfies a `required_location_regex`);
-    * a place-less board copy ("Remote", "") matches any ATS copy of the same
-      work mode;
-    * otherwise the two must share a geography token.
-    """
-    if _is_remote(ats) != _is_remote(board):
+    if is_remote_posting(ats) != is_remote_posting(board):
         return False
     ga, gb = _geo_tokens(ats.location), _geo_tokens(board.location)
-    if not gb:
+    if ga == gb:
         return True
-    if not ga:
+    if not gb or not gb < ga:
         return False
-    return _geography_overlaps(ga, gb)
+    return any(len(t) > 2 or t in _COUNTRY_TOKENS for t in gb)
+
+
+def _pending_ats_copy_cannot_cover(ats: Job, board: Job) -> bool:
+    """An ATS copy whose description is not fetched yet (SmartRecruiters list
+    rows) may still fail closed in `main`; it must not take a board copy that
+    already carries a full description down with it."""
+    return bool(
+        (ats.raw or {}).get("description_pending")
+        and not ats.description_text
+        and board.description_text
+    )
 
 
 def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:
     """Remove duplicates, preferring direct ATS postings over board listings.
 
     * A board job is dropped when a non-board (ATS) job has the same normalized
-      company AND title AND a compatible location: the ATS copy has the richer
-      description and the direct apply link. A London on-site ATS posting does
-      not swallow a US-remote board posting of the same title.
+      company AND title AND clearly the same place (equal normalized location
+      sets, or the board's a subset of the ATS copy's, with the same remote
+      predicate `match_location` uses): the ATS copy has the richer
+      description and the direct apply link. Anything less clear-cut keeps both
+      copies: a London on-site ATS posting does not swallow a US-remote board
+      posting, and "Remote - UK" does not swallow "Remote - US / UK". An ATS
+      copy still waiting for its description does not drop a board copy that
+      has one.
     * A job whose `id` already appeared is dropped (the same board posting
       comes back from the main search and from each `local_searches` pass).
     * Distinct jobs from the SAME source are all kept even when their titles
@@ -223,7 +223,8 @@ def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:
             dupes_removed += 1
             continue
         if job.source == "board" and any(
-            _locations_compatible(ats, job) for ats in ats_by_key.get(_key(job), ())
+            _board_copy_is_covered(ats, job) and not _pending_ats_copy_cannot_cover(ats, job)
+            for ats in ats_by_key.get(_key(job), ())
         ):
             dupes_removed += 1
             logger.debug("Dedup: dropping board duplicate '%s' at '%s' (ATS version kept)",

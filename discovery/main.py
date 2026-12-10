@@ -22,14 +22,14 @@ from pathlib import Path
 import yaml
 
 from scrapers.base import Job
-from scrapers.base import RETRY_FLAG
+from scrapers.base import GONE_FLAG, RETRY_FLAG
 from scrapers.greenhouse import GreenhouseScraper
 from scrapers.lever import LeverScraper
 from scrapers.ashby import AshbyScraper
 from scrapers.smartrecruiters import SmartRecruitersScraper
 from scrapers.workable import WorkableScraper
 from scrapers.jobspy import JobspyScraper
-from dedup import deduplicate_cross_source, normalize_company, normalize_title
+from dedup import deduplicate_cross_source, is_remote_posting, normalize_company, normalize_title
 from url_utils import normalize_url
 from url_utils import is_safe_ats_id
 from fsutil import (
@@ -121,6 +121,10 @@ def resolve_paths(framework_config: dict) -> tuple[Path, Path, Path]:
 
 SEEN_ID_MAX_AGE_DAYS = 60
 SEEN_ID_MAX_COUNT = 50000
+# Deferred-description retry state is tiny and short-lived: a deferred job is
+# re-stamped every run, so an entry older than this belongs to a vanished posting.
+RETRY_MAX_AGE_DAYS = 30
+RETRY_MAX_COUNT = 5000
 
 # (Company, normalized-title) pairs declined this many times in the applications
 # tracker get auto-filtered at discovery time. Each new posting of a repeated
@@ -353,16 +357,23 @@ def save_state(state: dict, state_file: Path) -> None:
             fresh = dict(sorted_items[:SEEN_ID_MAX_COUNT])
         state["seen_ids"] = fresh
 
-    # Per-job detail-fetch retry counts follow the same age cutoff, and an id
-    # that was marked seen is resolved, so its count is dropped. Garbled entries
-    # are dropped rather than trusted.
+    # Per-job detail-fetch retry counts: an id that was marked seen is resolved,
+    # so its count is dropped; entries not re-stamped within
+    # RETRY_MAX_AGE_DAYS belong to postings that vanished; garbled entries are
+    # dropped rather than trusted; and the newest RETRY_MAX_COUNT are kept.
     retries = state.get("description_retries")
     if isinstance(retries, dict):
         seen_now = state.get("seen_ids") if isinstance(state.get("seen_ids"), dict) else {}
-        state["description_retries"] = {
+        retry_cutoff = (now - timedelta(days=RETRY_MAX_AGE_DAYS)).isoformat()
+        live = {
             k: v for k, v in retries.items()
-            if isinstance(v, dict) and isinstance(v.get("at"), str) and v["at"] >= cutoff and k not in seen_now
+            if isinstance(v, dict) and isinstance(v.get("at"), str) and v["at"] >= retry_cutoff
+            and k not in seen_now
         }
+        if len(live) > RETRY_MAX_COUNT:
+            newest = sorted(live.items(), key=lambda kv: kv[1]["at"], reverse=True)
+            live = dict(newest[:RETRY_MAX_COUNT])
+        state["description_retries"] = live
 
     # Keep the previous good state as seen-jobs.json.bak, then replace the
     # file atomically so a crash mid-write can never leave a truncated state.
@@ -450,8 +461,8 @@ def match_location(job: Job, rules: dict) -> bool:
     loc_lower = (job.location or "").lower()
 
     # First: must be remote - OR match the local on-site allow regex.
-    is_remote = job.remote is True or "remote" in loc_lower
-    if not is_remote:
+    # (is_remote_posting is shared with cross-source dedup.)
+    if not is_remote_posting(job):
         local_pattern = rules.get("local_location_regex")
         if local_pattern:
             try:
@@ -618,8 +629,7 @@ def explain_match_rejection(job: Job, rules: dict) -> str | None:
 
     if rules.get("require_remote", False):
         loc_lower = (job.location or "").lower()
-        is_remote = job.remote is True or "remote" in loc_lower
-        if not is_remote:
+        if not is_remote_posting(job):
             local_pattern = rules.get("local_location_regex")
             if local_pattern:
                 try:
@@ -728,6 +738,21 @@ def description_missing(job: Job) -> bool:
     return bool(not job.description_text and (job.raw or {}).get("description_pending"))
 
 
+def filters_read_description(filters: dict) -> bool:
+    """True when at least one anti-target rule reads the job description.
+
+    A missing description only matters (defer, fail closed) when there is a
+    description rule that could not run; with none configured, every other ATS
+    surfaces an empty-description job, and so does this one."""
+    patterns = (filters or {}).get("anti_target_patterns") or {}
+    if not isinstance(patterns, dict):
+        return False
+    return any(
+        isinstance(rule, dict) and (rule.get("description_contains_any") or rule.get("description_contains_all"))
+        for rule in patterns.values()
+    )
+
+
 def retry_count(retries: dict, job_id: str) -> int:
     """Failed detail fetches recorded for `job_id` in earlier runs (0 if none/garbled)."""
     entry = retries.get(job_id)
@@ -753,9 +778,28 @@ def description_fetch_pending_retry(job: Job) -> bool:
 # of them. (The parser used to accept only names starting with "tier_", which
 # silently dropped every match filed under a configured tier like
 # `priority_companies` from /backfill.)
+#
+# Digests written by this version say so explicitly: a header marker
+# (DIGEST_FORMAT_MARKER) declares that match sections are marked, and each match
+# section carries MATCH_SECTION_MARKER on the line after its heading. The parser
+# then reads ONLY marked sections and never guesses from heading text. Digests
+# without the header marker (older files on disk) fall back to the heading
+# deny-list below. Untrusted text is single-lined into `###` / `- **` lines and
+# `## ` headings only, so a scraped field cannot forge a marker line.
+DIGEST_FORMAT_MARKER = "<!-- jobhunter-digest: explicit-sections -->"
+MATCH_SECTION_MARKER = "<!-- jobhunter-section: match -->"
 SKIPPED_SECTION_HEADING = "Skipped (Anti-Target Lanes)"
 CANDIDATES_SECTION_HEADING = "Candidate companies (not yet in companies.yaml)"
-NON_MATCH_SECTION_HEADINGS = (SKIPPED_SECTION_HEADING, CANDIDATES_SECTION_HEADING)
+NON_MATCH_SECTION_HEADINGS = (
+    SKIPPED_SECTION_HEADING,
+    CANDIDATES_SECTION_HEADING,
+    # Headings of the manual-ingest digest, which has no tier sections.
+    "Anti-target hits",
+    "Filtered (no match)",
+    "Previously declined in tracker",
+    "New candidate companies",
+    "Skipped (malformed entries)",
+)
 _NON_MATCH_FOLDED = frozenset(h.casefold() for h in NON_MATCH_SECTION_HEADINGS)
 
 _CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
@@ -814,6 +858,7 @@ def write_digest(
     lines: list[str] = []
     title_suffix = " (DRY RUN - state not updated)" if dry_run else ""
     lines.append(f"# Job Discovery Digest - {today_str} {stamp[:2]}:{stamp[2:4]}:{stamp[4:6]}{title_suffix}")
+    lines.append(DIGEST_FORMAT_MARKER)
     lines.append("")
     lines.append(f"- **Companies scanned:** {stats['companies_scanned']}")
     lines.append(f"- **Total jobs fetched:** {stats['total_fetched']}")
@@ -838,6 +883,8 @@ def write_digest(
             f"- **Skipped (no description available, clearance/cert filters cannot run):** "
             f"{stats['description_unavailable']}"
         )
+    if stats.get('posting_gone'):
+        lines.append(f"- **Skipped (posting no longer available):** {stats['posting_gone']}")
     lines.append("")
 
     if not matches:
@@ -857,6 +904,7 @@ def write_digest(
             if not is_match_section(heading):
                 heading = f"tier: {heading}"
             lines.append(f"## {heading}")
+            lines.append(MATCH_SECTION_MARKER)
             lines.append("")
             for score, job, _, _ in by_tier[tier]:
                 source_tag = " _(via board)_" if job.source == "board" else ""
@@ -1023,6 +1071,7 @@ def write_ingest_digest(
 
     lines: list[str] = []
     lines.append(f"# Manual Ingest Digest - {today_str} {stamp[:2]}:{stamp[2:4]}:{stamp[4:6]}")
+    lines.append(DIGEST_FORMAT_MARKER)
     lines.append("")
     lines.append(f"- **Postings submitted:** {len(results) + len(skipped)}")
     lines.append(f"- **Parsed and processed:** {len(results)}")
@@ -1056,6 +1105,7 @@ def write_ingest_digest(
         lines.append("---")
         lines.append("")
         lines.append("## Matches")
+        lines.append(MATCH_SECTION_MARKER)
         lines.append("")
         for score, job, _, _, _ in matches:
             lines.append(f"### {one_line(job.company)} - {one_line(job.title)}")
@@ -1253,6 +1303,17 @@ def parse_digest_matches(path: Path, digest_date: date) -> list[dict]:
     results: list[dict] = []
     current_tier: str | None = None
     current_job: dict | None = None
+    # A digest that declares explicit sections (everything the current writer
+    # emits) is read by its markers only. The header marker must appear before
+    # the first `##` heading; older digests fall back to the heading deny-list.
+    explicit = False
+    for line in lines:
+        if line.startswith("## "):
+            break
+        if line.strip() == DIGEST_FORMAT_MARKER:
+            explicit = True
+            break
+    section_name: str | None = None
 
     def finalize(job: dict | None) -> None:
         if job and job.get("url") and job.get("score") is not None:
@@ -1263,10 +1324,16 @@ def parse_digest_matches(path: Path, digest_date: date) -> list[dict]:
         if h2:
             finalize(current_job)
             current_job = None
-            name = h2.group(1)
-            # Every section the writer emits is a match section (named after
-            # its company tier) except the two in NON_MATCH_SECTION_HEADINGS.
-            current_tier = name if is_match_section(name) else None
+            section_name = h2.group(1)
+            # Explicit digests: a section is a match section only once its
+            # marker line is seen. Older digests: every section is a match
+            # section (named after its company tier) except the headings in
+            # NON_MATCH_SECTION_HEADINGS.
+            current_tier = None if explicit else (section_name if is_match_section(section_name) else None)
+            continue
+
+        if explicit and line.strip() == MATCH_SECTION_MARKER and section_name:
+            current_tier = section_name
             continue
 
         if not current_tier:
@@ -1706,6 +1773,7 @@ def main() -> int:
     results: list[tuple[int, Job, bool, str]] = []
     deferred_ids: set[str] = set()   # retryable description fetch failed; judge + mark seen next run
     description_unavailable = 0      # permanent detail failure: failed closed, not surfaced
+    posting_gone = 0                 # detail fetch said 404/410: posting no longer exists
     timeouts = company_timeouts(companies)
     retries = state.get(RETRY_STATE_KEY)
     if not isinstance(retries, dict):
@@ -1730,7 +1798,14 @@ def main() -> int:
             if is_anti:
                 results.append((0, job, False, reason))
                 continue
-        elif description_missing(job):
+        elif description_missing(job) and (job.raw or {}).get(GONE_FLAG):
+            # The ATS says the posting no longer exists (404/410): never surface
+            # it, with or without description filters.
+            logging.warning("%s: posting %r is gone (detail returned 404/410); skipping it",
+                            job.company, job.title)
+            posting_gone += 1
+            continue
+        elif description_missing(job) and filters_read_description(filters):
             if description_fetch_pending_retry(job):
                 # The detail fetch failed in a way that may succeed next run.
                 # Without the description the anti-target patterns (clearance,
@@ -1756,7 +1831,11 @@ def main() -> int:
         score = score_job(job, scoring)
         results.append((score, job, True, ""))
 
-    # Collapse regional variants: for matched rows, keep highest-scored per (company, normalized_title)
+    # Collapse variants: for matched rows, keep one per (company, normalized_title).
+    # Cross-source dedup is deliberately conservative (it only drops a board
+    # copy that is clearly the same posting), so this is where the remaining
+    # board/ATS twins meet: a direct ATS copy beats a board copy (richer
+    # description, direct apply link), then the higher score wins.
     best: dict = {}
     deduped: list = []
     for tup in results:
@@ -1765,7 +1844,8 @@ def main() -> int:
             deduped.append(tup)
             continue
         key = (normalize_company(_job.company or ""), normalize_title(_job.title))
-        if key not in best or best[key][0] < _score:
+        rank = (_job.source != "board", _score)
+        if key not in best or (best[key][1].source != "board", best[key][0]) < rank:
             best[key] = tup
     deduped.extend(best.values())
     results = deduped
@@ -1795,6 +1875,7 @@ def main() -> int:
         "repeat_decline_filtered": repeat_decline_filtered,
         "deferred_retry": len(deferred_ids),
         "description_unavailable": description_unavailable,
+        "posting_gone": posting_gone,
         "candidate_companies": candidates_mod.promotable_candidates(candidates_state),
     }
     out_path = write_digest(results, stats, digest_dir, dry_run=args.dry_run)

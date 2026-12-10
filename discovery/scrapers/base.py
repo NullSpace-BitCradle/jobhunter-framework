@@ -118,6 +118,9 @@ def parse_iso(s: Optional[str]) -> Optional[datetime]:
 # Set in `Job.raw` by an `enrich_job` whose detail fetch failed in a way that may
 # succeed on a later run (see SmartRecruitersScraper.enrich_job).
 RETRY_FLAG = "description_retry"
+# Set when the detail endpoint says the posting itself is gone (404/410). Such a
+# job is dropped even when no description filter is configured.
+GONE_FLAG = "posting_gone"
 
 USER_AGENT ="JobHunter-Framework/1.0 (personal job search tool)"
 
