@@ -11,14 +11,19 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_iso
+from .base import (
+    RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, strip_html, parse_iso, parse_records, text_field,
+)
+from url_utils import is_safe_ats_id
 
 logger = logging.getLogger(__name__)
 
 
 def _description_from_job_ad(job_ad: dict) -> str:
     """Plain text of the job description and qualifications sections."""
-    sections = (job_ad or {}).get("sections") or {}
+    sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
+    if not isinstance(sections, dict):
+        return ""
     parts = []
     for key in ("jobDescription", "qualifications"):
         section = sections.get(key)
@@ -61,8 +66,16 @@ class SmartRecruitersScraper(Scraper):
                 logger.warning("%s: SmartRecruiters returned non-JSON (offset %d)", company_name, offset)
                 break  # preserve partial results
 
-            content = data.get("content") or []
+            if not isinstance(data, dict):
+                logger.warning("%s: unexpected SmartRecruiters response shape (offset %d)", company_name, offset)
+                break  # preserve partial results
+
+            content = data.get("content")
+            if not isinstance(content, list):
+                content = []
             total_found = data.get("totalFound", 0)
+            if not isinstance(total_found, int) or isinstance(total_found, bool):
+                total_found = 0
 
             if offset == 0 and total_found == 0:
                 logger.warning(
@@ -76,17 +89,24 @@ class SmartRecruitersScraper(Scraper):
             if offset >= total_found or not content or offset >= self.MAX_PAGES * self.PAGE_SIZE:
                 break
 
-        jobs: list[Job] = []
-        for j in all_raw:
-            job_id = j.get("id") or j.get("uuid", "")
+        def parse(j: dict) -> Optional[Job]:
+            raw_id = j.get("id") or j.get("uuid") or ""
+            job_id = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
             if not job_id:
-                continue
-            title = (j.get("name") or "").strip()
-            location_obj = j.get("location") or {}
+                return None
+            if not is_safe_ats_id(job_id):
+                # The id is spliced into the apply URL and the detail request
+                # path, so anything outside [A-Za-z0-9_-] is dropped, not escaped.
+                logger.warning("%s: skipping SmartRecruiters posting with unsafe id %r", company_name, job_id[:40])
+                return None
+            title = text_field(j.get("name"))
+            location_obj = j.get("location")
+            if not isinstance(location_obj, dict):
+                location_obj = {}
             location_parts = [
-                (location_obj.get("city") or "").strip(),
-                (location_obj.get("region") or "").strip(),
-                (location_obj.get("country") or "").strip(),
+                text_field(location_obj.get("city")),
+                text_field(location_obj.get("region")),
+                text_field(location_obj.get("country")),
             ]
             location = ", ".join(p for p in location_parts if p)
             if location_obj.get("remote") is True:
@@ -109,7 +129,7 @@ class SmartRecruitersScraper(Scraper):
             if remote is None and "remote" in location.lower():
                 remote = True
 
-            jobs.append(Job(
+            return Job(
                 id=f"smartrecruiters:{company_slug}:{job_id}",
                 company=company_name,
                 company_slug=company_slug,
@@ -121,35 +141,49 @@ class SmartRecruitersScraper(Scraper):
                 posted_at=posted_at,
                 description_text=description,
                 raw=raw,
-            ))
-        return jobs
+            )
+
+        return parse_records(all_raw, parse, company_name, "SmartRecruiters")
+
+    @staticmethod
+    def _mark_retry(job: Job, retry: bool) -> None:
+        """Record whether the last detail fetch failed in a way worth retrying."""
+        job.raw = {**(job.raw or {}), RETRY_FLAG: retry}
 
     def enrich_job(self, job: Job) -> bool:
         """Fetch the posting detail (`/postings/{id}`) and fill in the description.
 
-        Returns True when a non-empty description was found. Network and parse
-        failures are logged and return False (the job just keeps no description).
+        Returns True when a non-empty description was found. Failures are logged
+        and return False (the job just keeps no description). A failure that may
+        succeed next time (timeout/connection error, 408/429/5xx, non-JSON body)
+        also sets `job.raw["description_retry"]`, so the scanner can defer the
+        job instead of judging it, and remembering it, without its description.
+        A permanent miss (404, empty description) leaves the flag clear.
         """
         parts = job.id.split(":", 2)
-        if len(parts) != 3 or not parts[2]:
+        if len(parts) != 3 or not is_safe_ats_id(parts[2]):
             return False
         url = f"{self.BASE_URL.format(slug=job.company_slug)}/{parts[2]}"
         try:
             resp = self._throttled_get(url, timeout=self.timeout)
         except requests.RequestException as e:
             logger.warning("%s: SmartRecruiters detail request failed: %s", job.company, e)
+            self._mark_retry(job, True)
             return False
         if not resp.ok:
             logger.warning("%s: SmartRecruiters detail returned %s for %s", job.company, resp.status_code, parts[2])
+            self._mark_retry(job, resp.status_code == 408 or resp.status_code in RETRYABLE_STATUS)
             return False
         try:
             detail = resp.json()
         except ValueError:
             logger.warning("%s: SmartRecruiters detail returned non-JSON", job.company)
+            self._mark_retry(job, True)
             return False
         description = _description_from_job_ad(detail.get("jobAd") if isinstance(detail, dict) else None)
         if not description:
+            self._mark_retry(job, False)
             return False
         job.description_text = description
-        job.raw = {**(job.raw or {}), "description_pending": False}
+        job.raw = {**(job.raw or {}), "description_pending": False, RETRY_FLAG: False}
         return True

@@ -1,12 +1,15 @@
 """Abstract base class for ATS scrapers. All scrapers produce normalized Job objects."""
 import html as html_mod
+import logging
 import re
 import time
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -40,7 +43,7 @@ _MULTI_WS = re.compile(r"\s+")
 
 def strip_html(s: str) -> str:
     """Strip HTML tags and collapse whitespace. Safe for None/empty input."""
-    if not s:
+    if not s or not isinstance(s, str):
         return ""
     s = _HTML_TAG.sub(" ", s)
     s = html_mod.unescape(s)
@@ -48,9 +51,51 @@ def strip_html(s: str) -> str:
     return s
 
 
+def text_field(value: object) -> str:
+    """A stripped string for an untrusted API field; anything that is not a str becomes ''."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def parse_records(
+    items: object,
+    parse: Callable[[dict], Optional["Job"]],
+    company_name: str,
+    ats_label: str,
+) -> list["Job"]:
+    """Turn an API's raw job array into Jobs, one record at a time.
+
+    One malformed record (a `null` item, a non-object, a field of the wrong
+    type) must not abort the whole scan: it is skipped and counted, and a
+    single warning reports how many were dropped. `parse` returns a Job, or
+    None for a record that is merely unusable (no id). A non-list `items`
+    yields no jobs.
+    """
+    if not isinstance(items, list):
+        if items is not None:
+            logger.warning("%s: %s returned a non-list jobs value; ignoring it", company_name, ats_label)
+        return []
+    jobs: list[Job] = []
+    malformed = 0
+    for item in items:
+        if not isinstance(item, dict):
+            malformed += 1
+            continue
+        try:
+            job = parse(item)
+        except (AttributeError, TypeError, ValueError, KeyError, OverflowError) as e:
+            malformed += 1
+            logger.debug("%s: %s record failed to parse: %r", company_name, ats_label, e)
+            continue
+        if job is not None:
+            jobs.append(job)
+    if malformed:
+        logger.warning("%s: skipped %d malformed %s record(s)", company_name, malformed, ats_label)
+    return jobs
+
+
 def parse_iso(s: Optional[str]) -> Optional[datetime]:
     """Parse an ISO 8601 string, handling the 'Z' suffix. Returns None on failure."""
-    if not s:
+    if not s or not isinstance(s, str):
         return None
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -58,7 +103,11 @@ def parse_iso(s: Optional[str]) -> Optional[datetime]:
         return None
 
 
-USER_AGENT = "JobHunter-Framework/1.0 (personal job search tool)"
+# Set in `Job.raw` by an `enrich_job` whose detail fetch failed in a way that may
+# succeed on a later run (see SmartRecruitersScraper.enrich_job).
+RETRY_FLAG = "description_retry"
+
+USER_AGENT ="JobHunter-Framework/1.0 (personal job search tool)"
 
 REQUEST_DELAY_SECONDS = 0.5
 

@@ -5,7 +5,7 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html
+from .base import Scraper, Job, strip_html, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -40,17 +40,18 @@ class LeverScraper(Scraper):
             logger.warning("%s: unexpected Lever response shape", company_name)
             return []
 
-        jobs: list[Job] = []
-        for j in data:
-            job_id = j.get("id", "")
+        def parse(j: dict) -> Optional[Job]:
+            job_id = j.get("id") or ""
             if not job_id:
-                continue
-            title = (j.get("text") or "").strip()
-            categories = j.get("categories") or {}
-            location = (categories.get("location") or "").strip()
-            commitment = (categories.get("commitment") or "").strip()
-            workplace_type = (j.get("workplaceType") or "").lower()
-            url_apply = j.get("hostedUrl") or j.get("applyUrl") or ""
+                return None
+            title = text_field(j.get("text"))
+            categories = j.get("categories")
+            if not isinstance(categories, dict):
+                categories = {}
+            location = text_field(categories.get("location"))
+            commitment = text_field(categories.get("commitment"))
+            workplace_type = text_field(j.get("workplaceType")).lower()
+            url_apply = text_field(j.get("hostedUrl")) or text_field(j.get("applyUrl"))
             created_at_ms = j.get("createdAt")
             posted_at: Optional[datetime] = None
             if isinstance(created_at_ms, (int, float)):
@@ -58,7 +59,8 @@ class LeverScraper(Scraper):
                     posted_at = datetime.fromtimestamp(created_at_ms / 1000.0, tz=timezone.utc)
                 except (OverflowError, OSError, ValueError):
                     posted_at = None
-            description = j.get("descriptionPlain") or strip_html(j.get("description") or "")
+            plain = j.get("descriptionPlain")
+            description = plain if isinstance(plain, str) and plain else strip_html(j.get("description") or "")
 
             remote: Optional[bool] = None
             if workplace_type == "remote":
@@ -68,7 +70,7 @@ class LeverScraper(Scraper):
             elif "remote" in location.lower():
                 remote = True
 
-            jobs.append(Job(
+            return Job(
                 id=f"lever:{company_slug}:{job_id}",
                 company=company_name,
                 company_slug=company_slug,
@@ -80,5 +82,6 @@ class LeverScraper(Scraper):
                 posted_at=posted_at,
                 description_text=description,
                 raw=j,
-            ))
-        return jobs
+            )
+
+        return parse_records(data, parse, company_name, "Lever")

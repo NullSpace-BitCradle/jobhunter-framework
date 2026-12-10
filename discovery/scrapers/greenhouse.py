@@ -4,7 +4,7 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_iso
+from .base import Scraper, Job, strip_html, parse_iso, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -35,15 +35,18 @@ class GreenhouseScraper(Scraper):
             logger.warning("%s: Greenhouse returned non-JSON", company_name)
             return []
 
-        jobs_raw = data.get("jobs", []) or []
-        jobs: list[Job] = []
-        for j in jobs_raw:
-            job_id = str(j.get("id", ""))
+        if not isinstance(data, dict):
+            logger.warning("%s: unexpected Greenhouse response shape", company_name)
+            return []
+
+        def parse(j: dict) -> Optional[Job]:
+            job_id = str(j.get("id") or "")
             if not job_id:
-                continue
-            title = (j.get("title") or "").strip()
-            location = ((j.get("location") or {}).get("name") or "").strip()
-            url_apply = j.get("absolute_url", "")
+                return None
+            title = text_field(j.get("title"))
+            location_obj = j.get("location")
+            location = text_field(location_obj.get("name")) if isinstance(location_obj, dict) else ""
+            url_apply = text_field(j.get("absolute_url"))
             # Prefer the FIRST publish date: updated_at moves whenever a recruiter
             # edits the posting, which would hand an old role the freshness bonus.
             # The documented list response only carries updated_at, so this is a
@@ -62,7 +65,7 @@ class GreenhouseScraper(Scraper):
             elif any(s in loc_lower for s in ["onsite", "on-site", "on site"]):
                 remote = False
 
-            jobs.append(Job(
+            return Job(
                 id=f"greenhouse:{company_slug}:{job_id}",
                 company=company_name,
                 company_slug=company_slug,
@@ -74,5 +77,6 @@ class GreenhouseScraper(Scraper):
                 posted_at=posted_at,
                 description_text=description,
                 raw=j,
-            ))
-        return jobs
+            )
+
+        return parse_records(data.get("jobs"), parse, company_name, "Greenhouse")
