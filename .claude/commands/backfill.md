@@ -23,7 +23,16 @@ Parse `$ARGUMENTS` for optional flags, all forwarded to the Python backend:
 - `--min-score N` - only include highest-ever score >= N
 - `--max-score N` - only include highest-ever score <= N (useful for the lower-scored gap-fill case)
 
-Pass through any recognized flags whose values match `^[0-9]+$` (drop a non-numeric value with a one-line warning naming what was dropped). Ignore unrecognized flags with a one-line warning. Never interpolate raw `$ARGUMENTS` into the shell command - forward only the recognized flags above, each quoted. `$ARGUMENTS` must never be pasted into the command string: rebuild the argument list from the allowlisted flags only, so shell globbing and word-splitting can never fire (an unquoted expansion turned a hypothetical `--days *` into a list of filenames in the review).
+Pass through any recognized flags whose values match `^[0-9]+$` (drop a non-numeric value with a one-line warning naming what was dropped). Ignore unrecognized flags with a one-line warning. Never interpolate raw `$ARGUMENTS` into the shell command. Instead, record each kept flag as an assignment line, which Step 2 puts at the top of the command it runs:
+
+| User passed | Assignment line to prepend |
+|---|---|
+| `--days N` | `DAYS='N'` |
+| `--limit N` | `LIMIT='N'` |
+| `--min-score N` | `MIN_SCORE='N'` |
+| `--max-score N` | `MAX_SCORE='N'` |
+
+Write an assignment only after you have confirmed the value is digits only; a dropped value never reaches the command string. The script in Step 2 checks `^[0-9]+$` again and quotes every value, so shell globbing and word-splitting can never fire (an unquoted expansion turned a hypothetical `--days *` into a list of filenames in the review).
 
 ## Step 1 - Load config
 
@@ -36,19 +45,16 @@ If `config.yaml` is missing, fall back to `discovery/output/` and `applications.
 
 ## Step 2 - Run the backfill
 
-Execute from the discovery venv:
+Execute from the discovery venv. Run the whole block below as one Bash command, with the assignment lines from Argument parsing (`DAYS='7'` and so on, only for flags the user passed) pasted on lines above it. Each Bash call is a fresh shell, so the variables must be in the same command:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)/discovery" && {
   PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe
   args=(--backfill)
-  # For each recognized flag the user actually passed, check its value
-  # matches ^[0-9]+$ and append both words, e.g.:
-  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--days "$N")
-  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--limit "$N")
-  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--min-score "$N")
-  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--max-score "$N")
-  # (never paste $ARGUMENTS here)
+  if [[ "${DAYS:-}" =~ ^[0-9]+$ ]]; then args+=(--days "$DAYS"); fi
+  if [[ "${LIMIT:-}" =~ ^[0-9]+$ ]]; then args+=(--limit "$LIMIT"); fi
+  if [[ "${MIN_SCORE:-}" =~ ^[0-9]+$ ]]; then args+=(--min-score "$MIN_SCORE"); fi
+  if [[ "${MAX_SCORE:-}" =~ ^[0-9]+$ ]]; then args+=(--max-score "$MAX_SCORE"); fi
   "$PY" main.py "${args[@]}"
 }
 ```
