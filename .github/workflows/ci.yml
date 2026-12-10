@@ -72,9 +72,8 @@ jobs:
           cache: pip
           cache-dependency-path: discovery/requirements.lock
 
-      - name: Install dependencies
-        working-directory: discovery
-        run: python -m pip install -r requirements.lock
+      - name: Install ruff (version pinned in requirements.lock)
+        run: python -m pip install "$(grep -E '^ruff==' discovery/requirements.lock)"
 
       - name: Ruff
         run: ruff check discovery
