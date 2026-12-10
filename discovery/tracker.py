@@ -157,7 +157,7 @@ def section_for(status: str) -> str | None:
 
 _SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
-_STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
+STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
 
 
 # Characters str.splitlines() treats as line breaks; a cell must contain none.
@@ -566,7 +566,7 @@ def files_without_generated(files_cell: str) -> str:
     links = _files_links(files_cell)
     if not links:
         return files_cell
-    return build_files_cell([(l, t) for l, t in links if l not in GENERATED_LABELS])
+    return build_files_cell([(label, target) for label, target in links if label not in GENERATED_LABELS])
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +673,7 @@ class TrackerDoc:
 
     def refresh_stats_line(self) -> None:
         """Keep an existing `**Current state:**` line current (never inserts one)."""
-        idx = next((i for i, ln in enumerate(self.lines) if _STATS_LINE_RE.match(ln)), None)
+        idx = next((i for i, ln in enumerate(self.lines) if STATS_LINE_RE.match(ln)), None)
         if idx is None:
             return
         counts = {s: 0 for s in SECTIONS}
@@ -944,7 +944,7 @@ _SECOND_LEVEL = {"co", "com", "org", "net", "ac", "gov", "edu", "ltd", "plc"}
 def _registrable(domain: str) -> str:
     """Approximate registrable domain: `mail.acme.co.uk` -> `acme.co.uk`,
     `us.acme.com` -> `acme.com`. Not a full public-suffix list."""
-    labels = [l for l in domain.split(".") if l]
+    labels = [part for part in domain.split(".") if part]
     if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
         return ".".join(labels[-3:])
     return ".".join(labels[-2:])

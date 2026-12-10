@@ -3,7 +3,6 @@ SmartRecruiters enrichment, shared digest match-section format, and digest
 sanitization of untrusted names."""
 import json
 from datetime import date, datetime, timezone
-from pathlib import Path
 
 import pytest
 import yaml

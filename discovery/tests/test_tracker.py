@@ -11,7 +11,7 @@ import pytest
 import migrate_tracker
 import tracker
 from tracker import (
-    COLUMNS, SECTIONS, STATUSES, SECTION_FOR_STATUS, TrackerDoc, TrackerError,
+    COLUMNS, SECTIONS, STATUSES, SECTION_FOR_STATUS,
     check_contained, escape_cell, iter_tracker_rows, safe_delete, split_row,
 )
 

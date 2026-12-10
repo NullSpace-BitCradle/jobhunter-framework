@@ -160,38 +160,27 @@ Only files that passed this gate are offered to the user. `<output_dir>` should 
 
 ## Step 7 - Log the application
 
-Read `<applications_file>`. If it does not exist, create it by copying `applications.template.md` from the framework repo root, then proceed.
+Add the row with the tracker CLI; do not edit the tracker by hand. It creates `<applications_file>` from `applications.template.md` if the file is missing, adds any missing section, escapes a literal `|` in cells, fills Date Applied and Last Update with today, routes the row by status (`queued` -> `## Queued`, `declined_anti_target` -> `## Declined`, newest first), refreshes the stats line, and keeps a `.bak` of the previous file. Existing rows are never changed.
 
-The tracker has four sections, each with identical columns:
+Wrap each argument in single quotes, writing any `'` inside it as `'\''`. Company, role, URL and notes come from the JD and are untrusted text.
 
-- `## Queued` - status `queued` (generated, not yet submitted)
-- `## In Process` - statuses `applied` / `ack` / `screen` / `interview` / `offer`
-- `## Rejected` - status `rejected`
-- `## Declined` - statuses `withdrew` / `declined_anti_target`
+```bash
+cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" tracker.py add --company '<company>' --role '<role>' --url '<url>' --status queued --score '<score>' --resume '<resume_pdf>' --cover '<cover_pdf>' --jd '<jd_path>' --notes '<notes>'; }
+```
 
-If the file was created before this split and is missing any of the four section headers, add the missing sections at the bottom using the headers from `applications.template.md` before appending.
+Flag values:
 
-Append a new row with these values:
-
-| Column | Value |
+| Flag | Value |
 |---|---|
-| Date Applied | today (YYYY-MM-DD) |
-| Company | from the JD |
-| Role | from the JD |
-| Status | `queued` (or `declined_anti_target` if Step 5 ended there) - `/apply` only generates materials. The user still submits manually via each portal; `/triage` or `/submitted` flips the row to `applied` / `ack` later. |
-| Last Update | today |
-| Score | from the digest entry if one existed, else blank |
-| Files | `[resume](<resume_pdf>) / [cover](<cover_pdf>) / [jd](<jd_path>)` as markdown links. The `.tex` and `.txt` files sit beside each PDF. For `declined_anti_target` rows no resume/cover was generated, so just `[jd](<jd_path>)`. |
-| URL | source URL |
-| Notes | stretch-fit reason, refusal reason, or blank |
+| `--company`, `--role` | from the JD |
+| `--url` | source URL |
+| `--status` | `queued`, or `declined_anti_target` if Step 5 ended there. `/apply` only generates materials: the user still submits through each portal, and `/triage` or `/submitted` flips the row to `applied` / `ack` later. |
+| `--score` | from the digest entry if one existed, else `''` |
+| `--resume`, `--cover` | the two compiled PDFs (the `.tex` and `.txt` files sit beside each). Leave both flags out for `declined_anti_target`: no resume or cover letter was generated. |
+| `--jd` | the saved JD file |
+| `--notes` | stretch-fit reason, refusal reason, or `''` |
 
-**Row routing:**
-
-- Status `queued` -> append to `## Queued`
-- Status `declined_anti_target` -> append to `## Declined`
-- (`/apply` never produces other statuses directly; `/submitted`, `/triage`, and `/decline` handle cross-section moves)
-
-Preserve all existing rows untouched. Append at the top of the target section (newest first) unless the existing file is clearly ordered oldest-first, in which case append at the bottom. Never mix a row into the wrong section.
+The CLI builds the Files cell as `[resume](...) / [cover](...) / [jd](...)` from those paths. Exit 0 means the row was written. Any other exit is an error to show the user; nothing was logged, so do not report the row as added. Add `--dry-run` to see where a row would land without writing it.
 
 ## Step 8 - Report
 

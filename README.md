@@ -312,6 +312,8 @@ queued -> applied -> ack -> screen -> interview -> offer | rejected | withdrew
 Plus one status set directly by `/apply` when the MCD anti-target check refuses:
 - `declined_anti_target` - no resume or cover letter generated; the row is logged to `## Declined` immediately.
 
+**Tracker CLI:** the schema (columns, sections, statuses, row format) lives in `discovery/tracker.py`, and the commands read and write the tracker only through `tracker.py find|add|transition|dup-check|match-sender`. A literal `|` in a cell is stored as `\|`; the CLI does this for you. Run `discovery/venv/bin/python discovery/tracker.py --help` (Windows: `discovery\venv\Scripts\python.exe`) to use it directly. `/triage` ties mail to a row by sender domain only and applies changes only after you confirm; `/decline` deletes only `.pdf`, `.tex` and `.txt` files inside `output_dir`.
+
 **Files column format:** `[resume](<path>) / [cover](<path>) / [jd](<path>)` as three markdown links. The JD link is always present once a JD is fetched; resume and cover are present while the files exist.
 
 **File retention rule:** resume + cover letter files are retained only for roles the user actually submitted. `## Queued`, `## In Process`, and `## Rejected` rows keep their files. `## Declined` rows have their resume + cover files deleted. The JD file under `jobs/` is kept regardless - it is the record of the posting.
@@ -345,7 +347,7 @@ discovery\venv\Scripts\python.exe discovery\update_tracker_stats.py          # u
 discovery\venv\Scripts\python.exe discovery\update_tracker_stats.py --check  # print counts without writing
 ```
 
-The script is idempotent, so re-runs on unchanged state are safe.
+The script is idempotent, so re-runs on unchanged state are safe. It imports the section names and row parser from `discovery/tracker.py`, so its counts follow the same schema the commands write with. `tracker.py add`, `transition` and the other write paths refresh an existing stats line themselves on every save, so you only need this script after hand-editing the file.
 
 **Optional auto-update hook (Unix-only: Linux / macOS):** if you want Claude Code to refresh the stats line automatically whenever `applications.md` is touched via Edit/Write, add a `PostToolUse` hook to `.claude/settings.local.json`. This hook uses POSIX shell syntax, `jq`, `grep`, and forward-slash path matching, so it does not run natively in Windows PowerShell or `cmd.exe` (use the manual command above on Windows):
 
@@ -541,9 +543,11 @@ Then the writer picks roles by recency measured from the end of your most recent
 ```bash
 cd discovery
 source venv/bin/activate          # Windows: venv\Scripts\activate
-pip install -r requirements-dev.txt
+pip install -r requirements.lock      # pinned, reproducible; what CI installs
 python -m pytest tests/ -v
 ```
+
+`requirements.lock` is the exact pinned set (generated with `uv pip compile` from `requirements-dev.txt`) and is what CI installs, so use it when you want your environment to match CI. `requirements-dev.txt` is the loose version: runtime ranges plus pytest and ruff, for day-to-day development where you want newer compatible releases. Regenerate the lock when you change a dependency instead of editing pins by hand. The lint gate is `ruff check discovery` from the repo root (config in `ruff.toml`).
 
 The Python test suite covers all 6 scrapers (mocked), filter and scoring logic, state management (atomic writes, unreadable-state refusal, seen-id refresh), digest writing (unique names, dry-run isolation, UTF-8), cross-source deduplication, URL canonicalization, ingest filter rejection reasons (including local on-site allow-regex short-circuit), tracker parsing across the four-section Queued/In Process/Rejected/Declined layout, and JobSpy field mapping. The suite never touches the network: `tests/conftest.py` makes any real socket connection fail the test.
 
@@ -578,9 +582,11 @@ jobhunter-framework/
 │   ├── dedup.py                     # cross-source dedup + the shared title normalizer
 │   ├── fsutil.py                    # atomic UTF-8 writes, unreadable-state handling, unique digest names
 │   ├── requirements.txt             # runtime dependencies (compatible-release ranges)
-│   ├── requirements-dev.txt         # + pytest, used by CI
-│   ├── migrate_tracker.py           # one-shot: old 2-section layout -> new 4-section layout
-│   ├── update_tracker_stats.py      # refresh the stats line at the top of applications.md
+│   ├── requirements-dev.txt         # + pytest and ruff, for loose dev installs
+│   ├── requirements.lock            # pinned set generated from requirements-dev.txt; installed by CI
+│   ├── tracker.py                   # tracker schema and CLI: find|add|transition|dup-check|match-sender
+│   ├── migrate_tracker.py           # one-shot: old 2-section layout -> new 4-section layout (uses tracker.py's schema and parser)
+│   ├── update_tracker_stats.py      # refresh the stats line at the top of applications.md (uses tracker.py's parser)
 │   ├── scrapers/
 │   │   ├── base.py                  # Job dataclass + Scraper base + shared helpers
 │   │   ├── greenhouse.py

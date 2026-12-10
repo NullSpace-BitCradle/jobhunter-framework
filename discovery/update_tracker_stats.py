@@ -24,6 +24,11 @@ import sys
 from datetime import date
 from pathlib import Path
 
+# Section names, the stats-line pattern and row parsing come from tracker.py so
+# this hook cannot drift from the schema the commands write with. Running this
+# file as a script puts discovery/ on sys.path, so the plain import resolves.
+from tracker import SECTIONS, STATS_LINE_RE, iter_tracker_rows
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -60,29 +65,15 @@ def _resolve_tracker_path() -> Path:
 
 TRACKER_PATH = _resolve_tracker_path()
 
-# Section header positions we care about
-SECTION_NAMES = ("Queued", "In Process", "Rejected", "Declined")
-SECTION_HEADER_RE = re.compile(r"^## (Queued|In Process|Rejected|Declined)\s*$")
-DATA_ROW_RE = re.compile(r"^\|\s*(?:\d{4}-\d{2}-\d{2}|unknown)\b")
-STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
 STATUS_LEGEND_RE = re.compile(r"^## Status legend\s*$")
 
 
 def count_by_section(lines: list[str]) -> dict[str, int]:
-    """Walk the file, tracking which named section we are in, and count rows."""
-    counts = {name: 0 for name in SECTION_NAMES}
-    current: str | None = None
-    for line in lines:
-        m = SECTION_HEADER_RE.match(line)
-        if m:
-            current = m.group(1)
-            continue
-        if line.startswith("## "):
-            # Entered some other section (e.g. Status legend, Section routing)
-            current = None
-            continue
-        if current and DATA_ROW_RE.match(line):
-            counts[current] += 1
+    """Count tracker rows per named section with tracker.py's row parser."""
+    counts = {name: 0 for name in SECTIONS}
+    for row in iter_tracker_rows("\n".join(lines)):
+        if row.section in counts:
+            counts[row.section] += 1
     return counts
 
 
