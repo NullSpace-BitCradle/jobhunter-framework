@@ -21,7 +21,15 @@ Before Step 2, parse `$ARGUMENTS` and forward only these allowlisted flags to `d
 - `--verify` - verify company slugs return results (produces no digest)
 - `-v` / `--verbose` - verbose output
 
-Ignore any other flag or value with a one-line warning naming what was dropped. Never interpolate raw `$ARGUMENTS` into the shell command - pass through only the recognized flags above, each quoted. `$ARGUMENTS` must never be pasted into the command string: rebuild the argument list from the allowlisted flags only, so shell globbing and word-splitting can never fire (an unquoted expansion turned a hypothetical `--days *` into a list of filenames in the review).
+Ignore any other flag or value with a one-line warning naming what was dropped. Never interpolate raw `$ARGUMENTS` into the shell command. Instead, record each recognized flag as a fixed assignment line, which Step 2 puts at the top of the command it runs:
+
+| Flag | Line when the user passed it | Line when they did not |
+|---|---|---|
+| `--dry-run` | `DRY_RUN=1` | `DRY_RUN=0` |
+| `--verify` | `VERIFY=1` | `VERIFY=0` |
+| `-v` or `--verbose` | `VERBOSE=1` | `VERBOSE=0` |
+
+Always write all three lines, so a `DRY_RUN` or `VERBOSE` already exported in the environment cannot change the run. These are fixed literals: no user-supplied text ever appears in the command string. The Step 2 script turns the variables into a quoted argument array, so shell globbing and word-splitting can never fire (an unquoted expansion turned a hypothetical `--days *` into a list of filenames in the review).
 
 ## Step 1 - Load config
 
@@ -33,22 +41,20 @@ If missing, fall back to `discovery/output/` at the repo root.
 
 ## Step 2 - Run the scanner
 
-Execute the scanner (self-locating - works from any cwd inside the repo):
+Execute the scanner (self-locating - works from any cwd inside the repo). Run the whole block below as one Bash command, with all three assignment lines from Argument parsing (`DRY_RUN=...`, `VERIFY=...`, `VERBOSE=...`) pasted on lines above it. Each Bash call is a fresh shell, so the variables must be in the same command:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)/discovery" && {
   PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe
   args=()
-  # Append one element per recognized flag the user actually passed, e.g.:
-  #   args+=(--dry-run)
-  #   args+=(--verify)
-  #   args+=(-v)
-  # (empty when the user passed none; never paste $ARGUMENTS here)
+  if [ "${DRY_RUN:-}" = 1 ]; then args+=(--dry-run); fi
+  if [ "${VERIFY:-}" = 1 ]; then args+=(--verify); fi
+  if [ "${VERBOSE:-}" = 1 ]; then args+=(-v); fi
   "$PY" main.py "${args[@]}"
 }
 ```
 
-Stream stdout so the user sees progress. The `args` array holds only the allowlisted flags from Argument parsing (empty when the user passed none). If the user passed `--verify` or `--dry-run`, those get forwarded through and you should NOT try to summarize a digest afterward (verify produces no digest; dry-run may still produce one but the user is just sanity-checking).
+Stream stdout so the user sees progress. The `args` array holds only the allowlisted flags (empty when every line is `=0`, so a bare `/discover` runs `main.py` with no flags). If the user passed `--verify` or `--dry-run`, those get forwarded through and you should NOT try to summarize a digest afterward (verify produces no digest; dry-run may still produce one but the user is just sanity-checking).
 
 ## Step 3 - Summarize the digest
 
