@@ -22,7 +22,7 @@ from pathlib import Path
 import yaml
 
 from scrapers.base import Job
-from scrapers.base import RETRY_FLAG
+from scrapers.base import GONE_FLAG, RETRY_FLAG
 from scrapers.greenhouse import GreenhouseScraper
 from scrapers.lever import LeverScraper
 from scrapers.ashby import AshbyScraper
@@ -883,6 +883,8 @@ def write_digest(
             f"- **Skipped (no description available, clearance/cert filters cannot run):** "
             f"{stats['description_unavailable']}"
         )
+    if stats.get('posting_gone'):
+        lines.append(f"- **Skipped (posting no longer available):** {stats['posting_gone']}")
     lines.append("")
 
     if not matches:
@@ -1771,6 +1773,7 @@ def main() -> int:
     results: list[tuple[int, Job, bool, str]] = []
     deferred_ids: set[str] = set()   # retryable description fetch failed; judge + mark seen next run
     description_unavailable = 0      # permanent detail failure: failed closed, not surfaced
+    posting_gone = 0                 # detail fetch said 404/410: posting no longer exists
     timeouts = company_timeouts(companies)
     retries = state.get(RETRY_STATE_KEY)
     if not isinstance(retries, dict):
@@ -1795,6 +1798,13 @@ def main() -> int:
             if is_anti:
                 results.append((0, job, False, reason))
                 continue
+        elif description_missing(job) and (job.raw or {}).get(GONE_FLAG):
+            # The ATS says the posting no longer exists (404/410): never surface
+            # it, with or without description filters.
+            logging.warning("%s: posting %r is gone (detail returned 404/410); skipping it",
+                            job.company, job.title)
+            posting_gone += 1
+            continue
         elif description_missing(job) and filters_read_description(filters):
             if description_fetch_pending_retry(job):
                 # The detail fetch failed in a way that may succeed next run.
@@ -1821,7 +1831,11 @@ def main() -> int:
         score = score_job(job, scoring)
         results.append((score, job, True, ""))
 
-    # Collapse regional variants: for matched rows, keep highest-scored per (company, normalized_title)
+    # Collapse variants: for matched rows, keep one per (company, normalized_title).
+    # Cross-source dedup is deliberately conservative (it only drops a board
+    # copy that is clearly the same posting), so this is where the remaining
+    # board/ATS twins meet: a direct ATS copy beats a board copy (richer
+    # description, direct apply link), then the higher score wins.
     best: dict = {}
     deduped: list = []
     for tup in results:
@@ -1830,7 +1844,8 @@ def main() -> int:
             deduped.append(tup)
             continue
         key = (normalize_company(_job.company or ""), normalize_title(_job.title))
-        if key not in best or best[key][0] < _score:
+        rank = (_job.source != "board", _score)
+        if key not in best or (best[key][1].source != "board", best[key][0]) < rank:
             best[key] = tup
     deduped.extend(best.values())
     results = deduped
@@ -1860,6 +1875,7 @@ def main() -> int:
         "repeat_decline_filtered": repeat_decline_filtered,
         "deferred_retry": len(deferred_ids),
         "description_unavailable": description_unavailable,
+        "posting_gone": posting_gone,
         "candidate_companies": candidates_mod.promotable_candidates(candidates_state),
     }
     out_path = write_digest(results, stats, digest_dir, dry_run=args.dry_run)

@@ -12,7 +12,7 @@ from typing import Optional
 import requests
 
 from .base import (
-    RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field,
+    GONE_FLAG, RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field,
 )
 from url_utils import is_safe_ats_id
 
@@ -209,6 +209,8 @@ class SmartRecruitersScraper(Scraper):
         if not resp.ok:
             logger.warning("%s: SmartRecruiters detail returned %s for %s", job.company, resp.status_code, parts[2])
             self._mark_retry(job, resp.status_code in _RETRYABLE_DETAIL_STATUS)
+            if resp.status_code in (404, 410):
+                job.raw = {**(job.raw or {}), GONE_FLAG: True}
             return False
         try:
             detail = resp.json()

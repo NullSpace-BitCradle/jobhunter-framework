@@ -10,7 +10,7 @@ import pytest
 import main as main_mod
 from dedup import deduplicate_cross_source, is_remote_posting
 from main import match_location, parse_digest_matches, write_digest, write_ingest_digest
-from scrapers.base import Job, Scraper, RETRY_FLAG
+from scrapers.base import GONE_FLAG, Job, Scraper, RETRY_FLAG
 from scrapers.smartrecruiters import SmartRecruitersScraper
 from url_utils import detect_ats_from_url
 
@@ -141,6 +141,8 @@ class DetailScraper(Scraper):
     def enrich_job(self, job, timeout=None):
         self.calls += 1
         job.raw = {**job.raw, RETRY_FLAG: self.mode == "timeout"}
+        if self.mode == "gone":
+            job.raw[GONE_FLAG] = True
         return False
 
 
@@ -151,7 +153,7 @@ class FakeBoard:
         return [Job(**{**j.__dict__, "raw": dict(j.raw)}) for j in FakeBoard.jobs]
 
 
-def _scan_env(tmp_path, monkeypatch, filters_yaml, board_jobs=()):
+def _scan_env(tmp_path, monkeypatch, filters_yaml, board_jobs=(), scoring_yaml="{}"):
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     (cfg_dir / "companies.yaml").write_text(
@@ -159,7 +161,7 @@ def _scan_env(tmp_path, monkeypatch, filters_yaml, board_jobs=()):
     jobspy = "jobspy:\n  enabled: true\n" if board_jobs else ""
     (cfg_dir / "keywords.yaml").write_text(
         "match_rules:\n  tier_keywords_in_title: [senior]\n  domain_keywords_in_title: [security]\n"
-        "  require_remote: false\nscoring: {}\n" + jobspy, encoding="utf-8")
+        f"  require_remote: false\nscoring: {scoring_yaml}\n" + jobspy, encoding="utf-8")
     (cfg_dir / "filters.yaml").write_text(filters_yaml, encoding="utf-8")
     state_file, digest_dir = tmp_path / "state" / "seen-jobs.json", tmp_path / "out"
     config = tmp_path / "config.yaml"
@@ -201,6 +203,98 @@ class TestBoardTwinSurvivesFailedClosedAtsCopy:
         text, state = run(DetailScraper([_job(**PENDING)], mode))
         assert "Senior Security Engineer" in text
         assert "linkedin.example/abc123" in text
+
+
+BOARD_BONUS = "{description_bonus: {fantastic: 9}}"
+
+
+class TestKeptTwinsCollapseInMain:
+    """Dedup keeps a twin unless it is clearly the same posting, so `main`'s
+    collapse is where kept ATS/board twins meet."""
+
+    @staticmethod
+    def _twins(ats_desc="A plain role.", board_desc="A fantastic role."):
+        ats = _job(id="greenhouse:acme:1", location="Remote - UK", description_text=ats_desc,
+                   url="https://ats.example/1")
+        board = _job(id="jobspy:linkedin:2", source="board", location="Remote - US / UK",
+                     description_text=board_desc, url="https://board.example/2")
+        return ats, board
+
+    def test_ats_copy_beats_a_higher_scoring_board_twin(self, tmp_path, monkeypatch):
+        ats, board = self._twins()
+        run = _scan_env(tmp_path, monkeypatch, "anti_target_patterns: {}\n", [board], BOARD_BONUS)
+        text, _ = run(DetailScraper([ats]))
+        assert "ats.example/1" in text
+        assert "board.example/2" not in text
+        assert text.count("Senior Security Engineer") == 1
+
+    def test_board_twin_wins_only_when_it_is_the_only_match(self, tmp_path, monkeypatch):
+        ats, board = self._twins(ats_desc="A clearance is required role.")
+        run = _scan_env(tmp_path, monkeypatch, CLEARANCE_FILTERS, [board])
+        text, _ = run(DetailScraper([ats]))
+        # Policy: every copy is judged on its own text. The ATS copy is an
+        # anti-target hit; the board twin (not clearly the same posting, thinner
+        # description) is judged on its own and surfaces.
+        assert "board.example/2" in text
+        assert "ats.example/1" not in text
+        assert "1x clearance required" in text
+
+    def test_both_copies_anti_target_are_both_counted(self, tmp_path, monkeypatch):
+        ats, board = self._twins(board_desc="A clearance is required role.", ats_desc="A clearance is required role.")
+        run = _scan_env(tmp_path, monkeypatch, CLEARANCE_FILTERS, [board])
+        text, _ = run(DetailScraper([ats]))
+        assert "Senior Security Engineer" not in text
+        assert "2x clearance required" in text
+
+
+class TestPostingGone:
+    @pytest.mark.parametrize("filters_yaml", ["anti_target_patterns: {}\n", CLEARANCE_FILTERS])
+    def test_404_is_dropped_with_or_without_description_filters(self, tmp_path, monkeypatch, filters_yaml):
+        run = _scan_env(tmp_path, monkeypatch, filters_yaml)
+        text, state = run(DetailScraper([_job(**PENDING)], "gone"))
+        assert "Senior Security Engineer" not in text
+        assert "posting no longer available" in text
+        assert "greenhouse:acme:sr1" in state["seen_ids"]
+
+    @pytest.mark.parametrize("status,gone", [(404, True), (410, True), (403, False), (500, False)])
+    def test_smartrecruiters_flags_only_404_and_410_as_gone(self, status, gone):
+        from unittest.mock import MagicMock, patch
+        scraper = SmartRecruitersScraper()
+        job = _job(id="smartrecruiters:acme:sr9", company_slug="acme", description_text="",
+                   raw={"description_pending": True})
+        resp = MagicMock(ok=False, status_code=status)
+        with patch.object(scraper, "_throttled_get", return_value=resp):
+            assert scraper.enrich_job(job) is False
+        assert job.raw.get(GONE_FLAG, False) is gone
+
+    def test_empty_job_ad_is_not_gone(self):
+        from unittest.mock import MagicMock, patch
+        scraper = SmartRecruitersScraper()
+        job = _job(id="smartrecruiters:acme:sr9", company_slug="acme", description_text="",
+                   raw={"description_pending": True})
+        resp = MagicMock(ok=True, status_code=200)
+        resp.json.return_value = {"jobAd": {}}
+        with patch.object(scraper, "_throttled_get", return_value=resp):
+            scraper.enrich_job(job)
+        assert GONE_FLAG not in job.raw
+
+
+class TestBoardTwinThenDeferredAtsCopy:
+    def test_board_copy_surfaces_first_and_the_ats_copy_follows_once_it_resolves(self, tmp_path, monkeypatch):
+        # Documented behaviour: while the SmartRecruiters copy is deferred its
+        # board twin (which has a full description) is not held back. The same
+        # role can therefore appear once via the board and later via the ATS.
+        board = _job(id="jobspy:linkedin:abc123", source="board", description_text="Full clean description.",
+                     url="https://board.example/abc123")
+        run = _scan_env(tmp_path, monkeypatch, CLEARANCE_FILTERS, [board])
+        scraper = DetailScraper([_job(**PENDING, url="https://ats.example/sr1")], "timeout")
+        text1, _ = run(scraper)
+        assert "board.example/abc123" in text1 and "ats.example/sr1" not in text1
+        text2, state2 = run(scraper)
+        assert "Senior Security Engineer" not in text2             # board copy is seen; ATS copy deferred
+        assert state2["description_retries"]["greenhouse:acme:sr1"]["count"] == 2
+        text3, _ = run(scraper)
+        assert "ats.example/sr1" in text3 and main_mod.UNVERIFIED_NOTE in text3
 
 
 class TestNoDescriptionFilters:
