@@ -1,0 +1,24 @@
+# Lint gate for the discovery package. Python 3.10 is the documented minimum.
+target-version = "py310"
+
+[lint]
+# Pycodestyle errors plus Pyflakes (Ruff's long-standing default). Selected
+# explicitly so a newer Ruff default does not start failing untouched code.
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# Violations already in the tree. Ignored per file so this gate can run
+# without editing those modules.
+"discovery/candidates.py" = ["F401"]
+"discovery/migrate_tracker.py" = ["F401"]
+"discovery/scrapers/base.py" = ["F841"]
+"discovery/scrapers/jobspy.py" = ["F401", "F841"]
+"discovery/tests/test_backfill.py" = ["E402", "F401", "F541"]
+"discovery/tests/test_candidates.py" = ["F401"]
+"discovery/tests/test_dedup.py" = ["F401"]
+"discovery/tests/test_filters.py" = ["F401"]
+"discovery/tests/test_ingest.py" = ["F401"]
+"discovery/tests/test_jobspy.py" = ["E402", "F401"]
+"discovery/tests/test_main.py" = ["F401"]
+"discovery/tests/test_scrapers.py" = ["F401"]
+"discovery/tests/test_url_utils.py" = ["F401"]
