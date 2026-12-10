@@ -19,6 +19,18 @@ Designed to be idempotent: re-running on an already-migrated file is a no-op
 (rows already in the correct section stay put; Files column already containing
 a [jd] link is untouched).
 
+Safety (it rewrites the whole tracker, so it refuses rather than guesses):
+  * Every `|` line in the source must be accounted for: a table header, a
+    separator, a parsed tracker row, or a short line of a non-tracker table.
+    A row-like line the parser could not place, or a row with a value in a
+    column the 4-section layout has no place for, stops the run (exit 2).
+  * The rendered text is parsed back and must hold exactly the source rows
+    (same ids, dates, companies, roles, URLs and notes).
+  * Rows keep the ids they had before the migration (stamped as markers).
+  * The write holds the tracker lock and is atomic (temp file + os.replace).
+    The first backup, `<name>.pre-migrate.bak`, is never overwritten; a rerun
+    on changed content writes `<name>.pre-migrate_2.bak` and so on.
+
 Usage:
     python3 discovery/migrate_tracker.py             # dry run (default): prints plan
     python3 discovery/migrate_tracker.py --dry-run   # same, explicit
@@ -28,15 +40,20 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
+import fsutil
 import tracker
 from tracker import (
-    COLUMNS, SECTIONS, SECTION_FOR_STATUS, TrackerRow,
-    canonical_status, format_row, generated_file_paths, iter_tracker_rows,
-    path_key, paths_linked_by, safe_delete, template_sections, to_tilde,
+    ALL_STATUSES, COLUMNS, SECTIONS, SECTION_FOR_STATUS, TrackerError, TrackerRow,
+    canonical_status, format_link, format_row, generated_file_paths, is_separator,
+    iter_tracker_rows, parse_links, path_key, paths_linked_by, safe_delete, split_lines,
+    split_row, template_sections, to_tilde,
 )
+
+_KNOWN_COLUMNS = frozenset(c.lower() for c in COLUMNS)
 
 log = logging.getLogger("migrate_tracker")
 
@@ -84,14 +101,15 @@ def build_files_column(row: TrackerRow, jd_path: Path | None) -> str:
     """Reassemble the Files cell, preserving existing links and appending a
     [jd](path) link if one is not already present."""
     base = row.files.strip()
-    if jd_path is None or "[jd](" in base:
+    if jd_path is None or any(lk.label == "jd" for lk in parse_links(base)):
         return base
-    jd_link = f"[jd]({to_tilde(jd_path)})"
+    jd_link = format_link("jd", to_tilde(jd_path))
     return f"{base} / {jd_link}" if base else jd_link
 
 
 def render(by_section: dict[str, list[tuple[TrackerRow, str]]], template_text: str | None = None) -> str:
-    """Build the migrated tracker text from the template and the routed rows."""
+    """Build the migrated tracker text from the template and the routed rows.
+    Each row carries its pre-migration id as a marker."""
     preamble, blocks = template_sections(template_text)
     out = [preamble.rstrip("\n") + "\n\n"]
     for section in SECTIONS:
@@ -100,14 +118,65 @@ def render(by_section: dict[str, list[tuple[TrackerRow, str]]], template_text: s
             values = {c: row.get(c) for c in COLUMNS}
             values["Status"] = canonical_status(row.status)
             values["Files"] = files_col
-            out.append(format_row(values) + "\n")
+            out.append(format_row(values, row_id=row.id) + "\n")
         out.append("\n")
     return "".join(out).rstrip("\n") + "\n"
 
 
-def plan(app_file: Path, jobs_dir: Path, output_dir: Path) -> tuple[str, list[Path], dict, list[TrackerRow]]:
+def _row_like(cells: list[str]) -> bool:
+    """Would a reader take this table line for an application row?"""
+    return len(cells) >= 5 or any(canonical_status(c) in ALL_STATUSES for c in cells)
+
+
+def account_rows(text: str, rows: list[TrackerRow]) -> list[str]:
+    """Problems that make a full rewrite unsafe. Empty list = every `|` line in
+    `text` is a header, a separator, a parsed row, an empty line, or a short
+    line of a non-tracker table; and no row has a value the new layout drops."""
+    lines = split_lines(text)
+    parsed = {r.line_no for r in rows}
+    problems: list[str] = []
+    for i, line in enumerate(lines):
+        if not line.lstrip().startswith("|") or is_separator(line):
+            continue
+        if i + 1 < len(lines) and is_separator(lines[i + 1]):
+            continue  # a table header
+        if i in parsed:
+            continue
+        cells = split_row(line)
+        if not any(cells):
+            continue
+        if _row_like(cells):
+            problems.append(f"line {i + 1}: not read as a tracker row (no tracker table header above "
+                            f"it?): {line.strip()[:120]}")
+    for r in rows:
+        extra = sorted(k for k, v in r.cells.items() if v.strip() and k not in _KNOWN_COLUMNS)
+        if extra:
+            problems.append(f"line {r.line_no + 1}: {r.company} - {r.role} has values in column(s) "
+                            f"{', '.join(extra)} that the 4-section layout has no place for")
+    return problems
+
+
+def _fingerprint(r: TrackerRow) -> tuple:
+    return (r.id, r.date, r.company, r.role, r.url, r.notes, r.get("Score"), r.get("Last Update"))
+
+
+def verify_render(source_rows: list[TrackerRow], new_text: str) -> list[str]:
+    """The rendered text must parse back to exactly the source rows."""
+    after = list(iter_tracker_rows(new_text))
+    want = sorted(_fingerprint(r) for r in source_rows)
+    got = sorted(_fingerprint(r) for r in after)
+    if want == got:
+        return []
+    missing = [f for f in want if f not in got]
+    extra = [f for f in got if f not in want]
+    return [f"rendered tracker does not match the source: {len(source_rows)} row(s) in, "
+            f"{len(after)} out; missing {missing[:3]}, unexpected {extra[:3]}"]
+
+
+def plan(app_file: Path, jobs_dir: Path, output_dir: Path,
+         text: str | None = None) -> tuple[str, list[Path], dict, list[TrackerRow]]:
     """Compute (new_text, files_to_delete, by_section, unknown_status_rows)."""
-    rows = list(iter_tracker_rows(app_file))
+    rows = list(iter_tracker_rows(text if text is not None else app_file))
     print(f"Parsed {len(rows)} rows from tracker")
 
     jd_index: dict[str, Path] = {}
@@ -127,7 +196,7 @@ def plan(app_file: Path, jobs_dir: Path, output_dir: Path) -> tuple[str, list[Pa
             unknown.append(r)
             continue
         jd = find_jd_path(r, jd_index)
-        if "[jd](" not in r.files:
+        if not any(lk.label == "jd" for lk in parse_links(r.files)):
             if jd is not None:
                 jd_added += 1
             else:
@@ -167,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jd-dir", type=Path, help="JD directory (default: config.yaml)")
     ap.add_argument("--output-dir", type=Path, help="output_dir (default: config.yaml)")
     ap.add_argument("--config", type=Path, help="framework config.yaml")
+    ap.add_argument("--lock-timeout", type=float, default=tracker.LOCK_TIMEOUT_DEFAULT,
+                    help="seconds to wait for another tracker writer")
     args = ap.parse_args(argv)
 
     paths = tracker.resolve_paths(args.config)
@@ -178,8 +249,48 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Tracker not found at {app_file}", file=sys.stderr)
         return 2
 
+    if not args.apply:
+        return _run(app_file, jobs_dir, output_dir, dry_run=True)
+    try:
+        # Read, check, back up and write under the tracker lock, so no CLI
+        # write can land between the read and the rewrite.
+        with tracker.tracker_lock(app_file, args.lock_timeout):
+            return _run(app_file, jobs_dir, output_dir, dry_run=False)
+    except TrackerError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"ERROR: could not write the migrated tracker ({e}); {app_file} was not changed",
+              file=sys.stderr)
+        return 2
+
+
+def write_backup(app_file: Path, text: str) -> Path:
+    """Save `text` as the pre-migration backup and return its path.
+
+    The first backup, `<name>.pre-migrate.bak`, is created exclusively and is
+    never overwritten. If it exists with other content, the next free
+    `<name>.pre-migrate_N.bak` is used. The copy is read back before returning.
+    """
+    first = app_file.with_name(app_file.name + ".pre-migrate.bak")
+    try:
+        with open(first, "x", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        backup = first
+    except FileExistsError:
+        if first.read_text(encoding="utf-8") == text:
+            return first
+        backup = fsutil.write_new_text(app_file.parent, app_file.name + ".pre-migrate", text, suffix=".bak")
+    if backup.read_text(encoding="utf-8") != text:
+        raise OSError(f"backup {backup} does not match the tracker")
+    return backup
+
+
+def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool) -> int:
     text = app_file.read_text(encoding="utf-8")
-    new_text, to_delete, by_section, unknown = plan(app_file, jobs_dir, output_dir)
+    new_text, to_delete, by_section, unknown = plan(app_file, jobs_dir, output_dir, text)
 
     if unknown:
         print(f"\n{len(unknown)} row(s) have an unknown status; fix them by hand, then rerun:",
@@ -188,7 +299,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  line {r.line_no + 1}: {r.company} - {r.role}: status {r.status!r}", file=sys.stderr)
         return 2
 
-    dry_run = not args.apply
+    rows = list(iter_tracker_rows(text))
+    problems = account_rows(text, rows) or verify_render(rows, new_text)
+    if problems:
+        print(f"\nRefusing to migrate: {len(problems)} problem(s). Nothing was written.", file=sys.stderr)
+        for p in problems:
+            print(f"  {p}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("No tracker rows found; nothing to migrate. Nothing was written.")
+        return 0
+
     print(f"{len(to_delete)} resume/cover path(s) referenced by Declined rows")
     if dry_run:
         # Run the containment check now so refusals show up in the plan.
@@ -207,12 +328,14 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY RUN - no changes written. Re-run with --apply to commit.")
         return 0
 
-    # Distinct from the `<name>.bak` that every tracker.py write refreshes, so
-    # the first CLI write after a migration doesn't overwrite this copy.
-    backup = app_file.with_name(app_file.name + ".pre-migrate.bak")
-    backup.write_text(text, encoding="utf-8")
-    app_file.write_text(new_text, encoding="utf-8")
-    print(f"Wrote {app_file} (backup at {backup})")
+    if new_text == text:
+        print(f"{app_file} is already migrated; tracker not rewritten")
+    else:
+        # Distinct from the `<name>.bak` that every tracker.py write refreshes,
+        # so the first CLI write after a migration doesn't overwrite this copy.
+        backup = write_backup(app_file, text)
+        fsutil.atomic_write_text(app_file, new_text)
+        print(f"Wrote {app_file} (backup at {backup})")
 
     deleted = refused = 0
     for p in to_delete:

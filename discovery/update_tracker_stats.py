@@ -27,7 +27,11 @@ from pathlib import Path
 # Section names, the stats-line pattern and row parsing come from tracker.py so
 # this hook cannot drift from the schema the commands write with. Running this
 # file as a script puts discovery/ on sys.path, so the plain import resolves.
-from tracker import SECTIONS, STATS_LINE_RE, iter_tracker_rows
+from fsutil import atomic_write_text
+from tracker import SECTIONS, STATS_LINE_RE, TrackerError, iter_tracker_rows, tracker_lock
+
+# A hook waits at most this long for a tracker.py writer, then skips.
+LOCK_TIMEOUT_SECONDS = 2.0
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -136,11 +140,25 @@ def main() -> int:
         print(f"Tracker not found at {TRACKER_PATH}", file=sys.stderr)
         return 2
 
+    if args.check:
+        return _update(check=True)
+    # Same lock as every tracker.py writer, so this hook never lands between a
+    # CLI command's read and its save. A hook must not stall the session: if a
+    # writer holds the lock, skip (that writer refreshes the stats line itself).
+    try:
+        with tracker_lock(TRACKER_PATH, LOCK_TIMEOUT_SECONDS):
+            return _update(check=False)
+    except TrackerError as e:
+        print(f"update_tracker_stats: skipped, {e}", file=sys.stderr)
+        return 0
+
+
+def _update(*, check: bool) -> int:
     text = TRACKER_PATH.read_text(encoding="utf-8")
     lines = text.splitlines()
     counts = count_by_section(lines)
 
-    if args.check:
+    if check:
         print(format_stats_line(counts))
         return 0
 
@@ -155,7 +173,7 @@ def main() -> int:
         # No change (line already identical) - skip write to keep mtime clean
         return 0
 
-    TRACKER_PATH.write_text(new_text, encoding="utf-8")
+    atomic_write_text(TRACKER_PATH, new_text)
     return 0
 
 
