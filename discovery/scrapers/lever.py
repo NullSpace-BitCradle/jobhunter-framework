@@ -5,7 +5,7 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_records, text_field
+from .base import Scraper, Job, id_field, strip_html, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ class LeverScraper(Scraper):
             return []
 
         def parse(j: dict) -> Optional[Job]:
-            job_id = j.get("id") or ""
+            job_id = id_field(j.get("id"))
             if not job_id:
                 return None
             title = text_field(j.get("text"))
@@ -54,7 +54,7 @@ class LeverScraper(Scraper):
             url_apply = text_field(j.get("hostedUrl")) or text_field(j.get("applyUrl"))
             created_at_ms = j.get("createdAt")
             posted_at: Optional[datetime] = None
-            if isinstance(created_at_ms, (int, float)):
+            if isinstance(created_at_ms, (int, float)) and not isinstance(created_at_ms, bool):
                 try:
                     posted_at = datetime.fromtimestamp(created_at_ms / 1000.0, tz=timezone.utc)
                 except (OverflowError, OSError, ValueError):

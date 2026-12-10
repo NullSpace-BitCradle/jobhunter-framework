@@ -353,6 +353,17 @@ def save_state(state: dict, state_file: Path) -> None:
             fresh = dict(sorted_items[:SEEN_ID_MAX_COUNT])
         state["seen_ids"] = fresh
 
+    # Per-job detail-fetch retry counts follow the same age cutoff, and an id
+    # that was marked seen is resolved, so its count is dropped. Garbled entries
+    # are dropped rather than trusted.
+    retries = state.get("description_retries")
+    if isinstance(retries, dict):
+        seen_now = state.get("seen_ids") if isinstance(state.get("seen_ids"), dict) else {}
+        state["description_retries"] = {
+            k: v for k, v in retries.items()
+            if isinstance(v, dict) and isinstance(v.get("at"), str) and v["at"] >= cutoff and k not in seen_now
+        }
+
     # Keep the previous good state as seen-jobs.json.bak, then replace the
     # file atomically so a crash mid-write can never leave a truncated state.
     keep_backup(state_file)
@@ -666,13 +677,27 @@ def fetch_all_jobs(companies: dict, verify_mode: bool = False) -> list[Job]:
     return all_jobs
 
 
-def enrich_description(job: Job) -> bool:
+def company_timeouts(companies: dict) -> dict[tuple[str, str], int | float]:
+    """{(ats, slug): timeout} for every company with a per-company `timeout`."""
+    out: dict[tuple[str, str], int | float] = {}
+    for _tier, entry in iter_company_entries(companies):
+        if not isinstance(entry, dict):
+            continue
+        timeout = entry.get("timeout")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            out[(str(entry.get("ats")), str(entry.get("slug")))] = timeout
+    return out
+
+
+def enrich_description(job: Job, timeout: int | float | None = None) -> bool:
     """Fetch a missing job description from the job's own ATS, if that ATS needs it.
 
     Scrapers flag such jobs with `raw["description_pending"]` (SmartRecruiters'
-    list endpoint returns summaries only). Returns True when a description was
-    filled in. One network call per job, so callers invoke it only after the
-    cheap title/location filters have passed.
+    list endpoint returns summaries only). `timeout` is the company's configured
+    timeout, so a slow tenant gets the same allowance for the detail fetch as for
+    the list fetch. Returns True when a description was filled in. One network
+    call per job, so callers invoke it only after the cheap title/location
+    filters have passed.
     """
     if job.description_text or not (job.raw or {}).get("description_pending"):
         return False
@@ -680,11 +705,34 @@ def enrich_description(job: Job) -> bool:
     if scraper is None:
         return False
     try:
-        return bool(scraper.enrich_job(job))
+        if timeout is None:
+            return bool(scraper.enrich_job(job))
+        return bool(scraper.enrich_job(job, timeout=timeout))
     except Exception as e:  # never let one flaky detail call abort the scan
         logging.warning("%s: could not fetch description: %s", job.company, e)
         job.raw = {**(job.raw or {}), RETRY_FLAG: True}
         return False
+
+
+# A transient detail-fetch failure defers a job; after this many failed runs
+# (counting the one that hit the limit) the job is surfaced tagged unverified
+# instead of being deferred forever.
+DESCRIPTION_RETRY_LIMIT = 3
+RETRY_STATE_KEY = "description_retries"
+UNVERIFIED_FLAG = "description_unverified"
+UNVERIFIED_NOTE = "description unavailable; clearance and certification filters could not be applied"
+
+
+def description_missing(job: Job) -> bool:
+    """True when the job still has no description although its ATS needs one."""
+    return bool(not job.description_text and (job.raw or {}).get("description_pending"))
+
+
+def retry_count(retries: dict, job_id: str) -> int:
+    """Failed detail fetches recorded for `job_id` in earlier runs (0 if none/garbled)."""
+    entry = retries.get(job_id)
+    count = entry.get("count") if isinstance(entry, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def description_fetch_pending_retry(job: Job) -> bool:
@@ -708,13 +756,15 @@ def description_fetch_pending_retry(job: Job) -> bool:
 SKIPPED_SECTION_HEADING = "Skipped (Anti-Target Lanes)"
 CANDIDATES_SECTION_HEADING = "Candidate companies (not yet in companies.yaml)"
 NON_MATCH_SECTION_HEADINGS = (SKIPPED_SECTION_HEADING, CANDIDATES_SECTION_HEADING)
+_NON_MATCH_FOLDED = frozenset(h.casefold() for h in NON_MATCH_SECTION_HEADINGS)
 
 _CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 
 
 def is_match_section(heading: str) -> bool:
     """True when a digest's `## heading` introduces matched jobs."""
-    return bool(heading.strip()) and heading.strip() not in NON_MATCH_SECTION_HEADINGS
+    name = heading.strip().casefold()
+    return bool(name) and name not in _NON_MATCH_FOLDED
 
 
 def one_line(value: object) -> str:
@@ -783,6 +833,11 @@ def write_digest(
         lines.append(
             f"- **Deferred (description fetch failed, retried next run):** {stats['deferred_retry']}"
         )
+    if stats.get('description_unavailable'):
+        lines.append(
+            f"- **Skipped (no description available, clearance/cert filters cannot run):** "
+            f"{stats['description_unavailable']}"
+        )
     lines.append("")
 
     if not matches:
@@ -811,6 +866,8 @@ def write_digest(
                     lines.append(f"- **Posted:** {job.posted_at.date().isoformat()}")
                 lines.append(f"- **Score:** {score}")
                 lines.append(f"- **Apply:** {one_line(job.url)}")
+                if (job.raw or {}).get(UNVERIFIED_FLAG):
+                    lines.append(f"- **Note:** {UNVERIFIED_NOTE}")
                 lines.append("")
 
     if skipped_anti:
@@ -843,9 +900,10 @@ def write_digest(
             # snippet for a slug that is a plain identifier.
             display = one_line(c.get('display_name', c.get('normalized_name', 'unknown')))
             lines.append(f"### {display}")
-            lines.append(f"- **Matches:** {c.get('total_matches', 0)} | **Cumulative score:** {c.get('total_score', 0)}")
-            first = one_line((c.get('first_seen') or '')[:10]) or 'unknown'
-            last = one_line((c.get('last_seen') or '')[:10]) or 'unknown'
+            lines.append(f"- **Matches:** {one_line(c.get('total_matches', 0))} | "
+                         f"**Cumulative score:** {one_line(c.get('total_score', 0))}")
+            first = one_line(one_line(c.get('first_seen'))[:10]) or 'unknown'
+            last = one_line(one_line(c.get('last_seen'))[:10]) or 'unknown'
             lines.append(f"- **First seen:** {first} | **Last seen:** {last}")
             ats, slug = one_line(c.get('discovered_ats')), one_line(c.get('discovered_slug'))
             if ats and is_safe_ats_id(slug) and is_safe_ats_id(ats):
@@ -853,7 +911,9 @@ def write_digest(
                 lines.append("  ```yaml")
                 lines.append(f"  - name: {json.dumps(display, ensure_ascii=False)}")
                 lines.append(f"    ats: {ats}")
-                lines.append(f"    slug: {slug}")
+                # Quoted: bare `on`, `no`, `yes`, `null` or `12345` would load
+                # as a bool / null / int, not the slug string.
+                lines.append(f"    slug: {json.dumps(slug)}")
                 lines.append("  ```")
             else:
                 lines.append(
@@ -1645,6 +1705,13 @@ def main() -> int:
 
     results: list[tuple[int, Job, bool, str]] = []
     deferred_ids: set[str] = set()   # retryable description fetch failed; judge + mark seen next run
+    description_unavailable = 0      # permanent detail failure: failed closed, not surfaced
+    timeouts = company_timeouts(companies)
+    retries = state.get(RETRY_STATE_KEY)
+    if not isinstance(retries, dict):
+        retries = {}
+    state[RETRY_STATE_KEY] = retries
+    run_iso = datetime.now(timezone.utc).isoformat()
     for job in new_jobs:
         is_anti, reason = is_anti_target(job, filters)
         if is_anti:
@@ -1657,18 +1724,35 @@ def main() -> int:
         # Some ATS list endpoints carry no job description (SmartRecruiters).
         # Fetch it only now, for jobs that already passed the title and location
         # gates, then re-run the anti-target patterns that read the description.
-        if enrich_description(job):
+        id_parts = job.id.split(":", 2)
+        if enrich_description(job, timeouts.get((id_parts[0], id_parts[1]) if len(id_parts) == 3 else ("", ""))):
             is_anti, reason = is_anti_target(job, filters)
             if is_anti:
                 results.append((0, job, False, reason))
                 continue
-        elif description_fetch_pending_retry(job):
-            # The detail fetch failed in a way that may succeed next run. Without
-            # the description the anti-target patterns (clearance, certs) cannot
-            # be checked, so neither surface the job nor remember it: it stays
-            # "new" and is enriched on the next scan.
-            deferred_ids.add(job.id)
-            continue
+        elif description_missing(job):
+            if description_fetch_pending_retry(job):
+                # The detail fetch failed in a way that may succeed next run.
+                # Without the description the anti-target patterns (clearance,
+                # certs) cannot be checked, so neither surface the job nor
+                # remember it: it stays "new" and is enriched on the next scan,
+                # but only DESCRIPTION_RETRY_LIMIT runs in a row.
+                attempts = retry_count(retries, job.id) + 1
+                if attempts < DESCRIPTION_RETRY_LIMIT:
+                    retries[job.id] = {"count": attempts, "at": run_iso}
+                    deferred_ids.add(job.id)
+                    continue
+                logging.warning("%s: description still unavailable after %d runs; surfacing %r as unverified",
+                                job.company, attempts, job.title)
+                job.raw = {**(job.raw or {}), UNVERIFIED_FLAG: True}
+            else:
+                # The detail fetch cannot succeed (posting gone, or it has no
+                # description at all). The anti-target patterns that read the
+                # description cannot run, so fail closed: do not surface it.
+                logging.warning("%s: no description available for %r; skipping it (clearance and "
+                                "certification filters cannot be checked)", job.company, job.title)
+                description_unavailable += 1
+                continue
         score = score_job(job, scoring)
         results.append((score, job, True, ""))
 
@@ -1680,7 +1764,7 @@ def main() -> int:
         if not _matched:
             deduped.append(tup)
             continue
-        key = ((_job.company or "").lower(), normalize_title(_job.title))
+        key = (normalize_company(_job.company or ""), normalize_title(_job.title))
         if key not in best or best[key][0] < _score:
             best[key] = tup
     deduped.extend(best.values())
@@ -1710,6 +1794,7 @@ def main() -> int:
         "declined_filtered": declined_filtered,
         "repeat_decline_filtered": repeat_decline_filtered,
         "deferred_retry": len(deferred_ids),
+        "description_unavailable": description_unavailable,
         "candidate_companies": candidates_mod.promotable_candidates(candidates_state),
     }
     out_path = write_digest(results, stats, digest_dir, dry_run=args.dry_run)
@@ -1726,6 +1811,10 @@ def main() -> int:
         # and come back as "new".
         now_iso = datetime.now(timezone.utc).isoformat()
         # Deferred jobs are left out so they come back as new and get enriched.
+        # Their retry counts persist; every other job's entry is resolved.
+        for j in new_jobs:
+            if j.id not in deferred_ids:
+                retries.pop(j.id, None)
         state["seen_ids"] = refresh_seen_ids(
             raw_seen, [i for i in fetched_ids if i not in deferred_ids], now_iso)
         save_state(state, state_file)

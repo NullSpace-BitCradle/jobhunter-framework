@@ -12,7 +12,7 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_iso, parse_records, text_field
+from .base import Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field
 from url_utils import is_safe_ats_id
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ class WorkableScraper(Scraper):
             return []
 
         def parse(j: dict) -> Optional[Job]:
-            job_id = j.get("id") or j.get("shortcode") or ""
+            job_id = id_field(j.get("id")) or id_field(j.get("shortcode"))
             if not job_id:
                 return None
             title = text_field(j.get("title"))

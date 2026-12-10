@@ -4,7 +4,7 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_iso, parse_records, text_field
+from .base import Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ class GreenhouseScraper(Scraper):
             return []
 
         def parse(j: dict) -> Optional[Job]:
-            job_id = str(j.get("id") or "")
+            job_id = id_field(j.get("id"))
             if not job_id:
                 return None
             title = text_field(j.get("title"))

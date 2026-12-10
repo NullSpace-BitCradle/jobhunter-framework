@@ -97,15 +97,31 @@ _GEO_SYNONYMS = (
     (re.compile(r"\bunited kingdom\b|\bu\.k\.?(?=\W|$)|\bgreat britain\b|\bengland\b|\bgb\b"), " uk "),
 )
 
-# Words that carry no geography: work arrangement, filler, and prefixes that
-# many different places share ("San Francisco" vs "San Diego", "New York" vs
-# "New Jersey").
+# Two-word places whose first word ("north", "new", "south") is meaningless on
+# its own. They are fused into one token before splitting, so "South America"
+# is not "North America" and "York, UK" is not "New York".
+_GEO_PHRASES = re.compile(
+    r"\b(?:north america|south america|central america|latin america|"
+    r"north carolina|south carolina|north dakota|south dakota|west virginia|"
+    r"new york|new jersey|new mexico|new hampshire|new zealand|"
+    r"south africa|south korea|north korea)\b"
+)
+
+# Words that carry no geography: work arrangement, filler and qualifiers
+# ("UK only"), and prefixes that many different places share ("San Francisco"
+# vs "San Diego").
 _GEO_STOPWORDS = frozenset({
     "remote", "hybrid", "onsite", "on", "site", "in", "and", "the", "of", "or",
     "area", "metropolitan", "greater", "metro", "work", "from", "home",
     "anywhere", "distributed", "city", "region", "office", "based",
+    "only", "flexible", "preferred", "multiple", "locations", "location", "hq",
+    "virtual", "telecommute", "full", "time", "various", "eligible", "wfh",
     "new", "san", "los", "las", "north", "south", "east", "west", "united",
 })
+
+# Tokens that name a country outright (everything else of length 2 is a state
+# or country code that cannot be trusted alone).
+_COUNTRY_TOKENS = frozenset({"us", "uk"})
 
 
 def _geo_tokens(location: str | None) -> frozenset[str]:
@@ -120,23 +136,62 @@ def _geo_tokens(location: str | None) -> frozenset[str]:
     low = (location or "").lower()
     for pattern, token in _GEO_SYNONYMS:
         low = pattern.sub(token, low)
+    low = _GEO_PHRASES.sub(lambda m: " " + m.group(0).replace(" ", "") + " ", low)
     return frozenset(
         w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1
     )
 
 
-def _locations_compatible(a: Job, b: Job) -> bool:
-    """True when two postings' locations could describe the same job.
+def _is_remote(job: Job) -> bool:
+    """True when the posting is remote and not hybrid.
 
-    Unknown or place-less locations ("", "Remote") are compatible with
-    anything, so the "prefer the ATS copy" behaviour is unchanged whenever
-    there is nothing to contradict it. Otherwise the two must share at least
-    one geography token.
+    Location text wins over the `remote` flag: "(Hybrid)" overrides a True
+    flag, and a bare False flag does not hide a "Remote" in the text.
     """
-    ga, gb = _geo_tokens(a.location), _geo_tokens(b.location)
-    if not ga or not gb:
+    loc = (job.location or "").lower()
+    if "hybrid" in loc:
+        return False
+    if "remote" in loc:
         return True
-    return bool(ga & gb)
+    return job.remote is True
+
+
+def _geography_overlaps(ga: frozenset[str], gb: frozenset[str]) -> bool:
+    shared = ga & gb
+    if shared & _COUNTRY_TOKENS:
+        return True
+    # A shared two-letter code ("CA", "DE", "IL", "CO") is ambiguous between a US
+    # state and a country. It only counts when neither side names a country the
+    # other does not: "Toronto, CA" vs "Remote, CA, USA" share "CA" but are not
+    # the same place.
+    countries_a, countries_b = ga & _COUNTRY_TOKENS, gb & _COUNTRY_TOKENS
+    conflict = countries_a != countries_b
+    return any(len(t) > 2 or not conflict for t in shared)
+
+
+def _locations_compatible(ats: Job, board: Job) -> bool:
+    """True when the board posting could be the ATS posting's twin.
+
+    Dropping the board copy is only safe when the ATS copy would pass the same
+    filters, so the test errs toward keeping both (`main` later collapses
+    matched variants):
+
+    * remote vs on-site/hybrid is never the same posting;
+    * an ATS copy with no place cannot vouch for a board copy that has one
+      ("Remote" ATS vs "Remote, US" board: the board copy may be the only one
+      that satisfies a `required_location_regex`);
+    * a place-less board copy ("Remote", "") matches any ATS copy of the same
+      work mode;
+    * otherwise the two must share a geography token.
+    """
+    if _is_remote(ats) != _is_remote(board):
+        return False
+    ga, gb = _geo_tokens(ats.location), _geo_tokens(board.location)
+    if not gb:
+        return True
+    if not ga:
+        return False
+    return _geography_overlaps(ga, gb)
 
 
 def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:

@@ -562,7 +562,9 @@ class TestMalformedRecords:
         with _patch_session(scraper, return_value=_mock_response(json_data=data)):
             jobs = scraper.fetch_jobs(*COMPANY)
         ids = [j.id for j in jobs]
-        assert "greenhouse:testco:12345" in ids       # the good record survives
+        # Exactly the two good records survive: the {"id": {"nested": 1}} record
+        # is skipped, not stringified into a Job id.
+        assert sorted(ids) == ["greenhouse:testco:12345", "greenhouse:testco:7"]
         assert all(isinstance(j.title, str) and isinstance(j.url, str) for j in jobs)
 
     @pytest.mark.parametrize("payload", [None, [], "x", 3, {"jobs": "nope"}, {"jobs": {"a": 1}}])
@@ -601,6 +603,16 @@ class TestMalformedRecords:
             jobs = scraper.fetch_jobs(*COMPANY)
         assert len(jobs) >= 1
         assert all(isinstance(j.location, str) for j in jobs)
+        assert [j.id for j in jobs if "[" in j.id or "{" in j.id] == []
+
+    def test_workable_non_scalar_shortcode_without_id_is_skipped(self):
+        scraper = WorkableScraper()
+        data = {"jobs": [{"shortcode": ["x"], "title": "Senior Security Engineer"},
+                         {"id": {"a": 1}, "title": "Senior Security Engineer"},
+                         {"id": {"a": 1}, "shortcode": "SC1", "title": "Senior Security Engineer"}]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        assert [j.id for j in jobs] == ["workable:testco:SC1"]
 
     def test_smartrecruiters_bad_items_skipped(self):
         scraper = SmartRecruitersScraper()
@@ -692,3 +704,101 @@ class TestSmartRecruitersRetryFlag:
         with _patch_session(scraper, return_value=_mock_response(json_data=SMARTRECRUITERS_DETAIL)):
             assert scraper.enrich_job(j) is True
         assert j.raw["description_retry"] is False
+
+
+# ---------------------------------------------------------------------------
+# Round 2: shared id helper, Lever createdAt bool, SmartRecruiters hardening
+# ---------------------------------------------------------------------------
+
+class TestIdField:
+    @pytest.mark.parametrize("value,expected", [
+        ("abc", "abc"), (" abc ", "abc"), (7, "7"), (True, ""), (False, ""), (1.5, ""),
+        (None, ""), ({"a": 1}, ""), (["x"], ""), ("", ""),
+    ])
+    def test_id_field(self, value, expected):
+        from scrapers.base import id_field
+        assert id_field(value) == expected
+
+    @pytest.mark.parametrize("cls,data,title_key", [
+        (GreenhouseScraper, {"jobs": [{"id": {"nested": 1}, "title": "Senior Security Engineer"}]}, None),
+        (LeverScraper, [{"id": {"nested": 1}, "text": "Senior Security Engineer"}], None),
+        (AshbyScraper, {"jobs": [{"id": {"nested": 1}, "title": "Senior Security Engineer"}]}, None),
+        (AshbyScraper, {"jobs": [{"id": ["x"], "title": "Senior Security Engineer"}]}, None),
+        (SmartRecruitersScraper, {"totalFound": 1, "content": [{"id": {"nested": 1}, "name": "Eng"}]}, None),
+    ])
+    def test_non_scalar_ids_are_skipped_in_every_scraper(self, cls, data, title_key):
+        scraper = cls()
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            assert scraper.fetch_jobs(*COMPANY) == []
+
+
+class TestLeverCreatedAt:
+    def test_bool_created_at_is_not_a_1970_timestamp(self):
+        scraper = LeverScraper()
+        data = [{"id": "a", "text": "Senior Security Engineer", "createdAt": True},
+                {"id": "b", "text": "Senior Security Engineer", "createdAt": 1775000000000}]
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            jobs = scraper.fetch_jobs(*COMPANY)
+        by_id = {j.id: j for j in jobs}
+        assert by_id["lever:testco:a"].posted_at is None
+        assert by_id["lever:testco:b"].posted_at.year >= 2026
+
+
+class TestSmartRecruitersDescriptionGaps:
+    @staticmethod
+    def _job_from(content_item):
+        scraper = SmartRecruitersScraper()
+        data = {"totalFound": 1, "content": [content_item]}
+        with _patch_session(scraper, return_value=_mock_response(json_data=data)):
+            return scraper, scraper.fetch_jobs(*COMPANY)[0]
+
+    def test_empty_inline_job_ad_is_still_pending(self):
+        _, job = self._job_from({"id": "sr-9", "name": "Eng", "jobAd": {}})
+        assert job.description_text == ""
+        assert job.raw["description_pending"] is True
+
+    def test_job_ad_without_text_sections_is_still_pending(self):
+        _, job = self._job_from({"id": "sr-9", "name": "Eng", "jobAd": {"sections": {"jobDescription": {"text": ""}}}})
+        assert job.raw["description_pending"] is True
+
+    def test_inline_job_ad_with_text_is_not_pending(self):
+        _, job = self._job_from({"id": "sr-9", "name": "Eng",
+                                 "jobAd": {"sections": {"jobDescription": {"text": "<p>Hello</p>"}}}})
+        assert job.description_text == "Hello"
+        assert "description_pending" not in job.raw
+
+    def test_additional_information_and_company_description_are_read(self):
+        scraper, job = self._job_from({"id": "sr-9", "name": "Eng"})
+        detail = {"jobAd": {"sections": {
+            "companyDescription": {"text": "<p>We build things.</p>"},
+            "jobDescription": {"text": "<p>Do work.</p>"},
+            "additionalInformation": {"text": "<p>Active TS/SCI clearance is required</p>"},
+        }}}
+        with _patch_session(scraper, return_value=_mock_response(json_data=detail)):
+            assert scraper.enrich_job(job) is True
+        assert "TS/SCI clearance is required" in job.description_text
+        assert "We build things." in job.description_text
+
+    @pytest.mark.parametrize("response,retry", [
+        (_mock_response(403), True),
+        (_mock_response(404), False),
+        (_mock_response(410), False),
+        (_mock_response(200, json_data=[]), True),
+        (_mock_response(200, json_data={}), False),
+        (_mock_response(200, json_data={"jobAd": {}}), False),
+    ])
+    def test_failure_classes(self, response, retry):
+        scraper, job = self._job_from({"id": "sr-9", "name": "Eng"})
+        with _patch_session(scraper, return_value=response):
+            assert scraper.enrich_job(job) is False
+        assert job.raw["description_retry"] is retry
+        assert job.raw["description_pending"] is True
+
+    def test_enrich_uses_the_company_timeout(self):
+        scraper, job = self._job_from({"id": "sr-9", "name": "Eng"})
+        with _patch_session(scraper, return_value=_mock_response(json_data=SMARTRECRUITERS_DETAIL)) as get:
+            scraper.enrich_job(job, timeout=45)
+        assert get.call_args.kwargs["timeout"] == 45
+        with _patch_session(scraper, return_value=_mock_response(json_data=SMARTRECRUITERS_DETAIL)) as get:
+            scraper.enrich_job(job)
+        assert get.call_args.kwargs["timeout"] == scraper.timeout
