@@ -6,7 +6,7 @@
 
 A [Claude Code](https://docs.anthropic.com/en/docs/claude-code) job-hunting workbench. Covers the full pipeline: career intake, role discovery across ATS platforms and job boards, tailored resume and cover letter generation with a hard zero-fabrication policy, and end-to-end application tracking.
 
-Built for candidates who care more about signal than volume, in any field and at any level. The lane-fit scoring and crown-jewel placement earn their keep whenever you are choosing among a few roles worth tailoring for, and the writer handles careers that include a break: recency is measured from the end of your most recent role, and a gap can be shown as a career break instead of costing you your earlier roles. The discovery examples are tuned for one tech search; [`examples/`](examples/) has a non-tech career document to start from.
+Built for candidates who care more about signal than volume, in any field and at any level. The lane-fit scoring and crown-jewel placement earn their keep whenever you are choosing among a few roles worth tailoring for, and the writer handles careers that include a break: recency is measured from the end of your most recent role, and a gap can be shown as a career break instead of costing you your earlier roles. The `discovery/config/*.example.yaml` files are tuned for one security search; [`examples/`](examples/) has a non-tech career document and a neutral starter `keywords.example.yaml` to start from (see [Adapting to your field](#adapting-to-your-field)).
 
 ## Responsible use
 
@@ -68,7 +68,7 @@ The framework separates code (this repo) from personal data (your user-data dire
     config/*.example.yaml           # tracked examples
   templates/                        # LaTeX resume + cover letter (vendored)
   tools/                            # validator + text export (vendored), sync check
-  examples/                         # fictional MCD + resume (non-tech, with a career break)
+  examples/                         # non-tech MCD + resume (with career break), neutral keywords starter
   docs/                             # MCD conventions, known limitations
   config.example.yaml               # framework config template
 ```
@@ -144,8 +144,21 @@ discovery:
 
 Create the directories:
 
+Linux / macOS / Git Bash:
+
 ```bash
 mkdir -p ~/JobHunt/jobs ~/JobHunt/output ~/JobHunt/discovery/{config,state,output}
+```
+
+Windows (PowerShell):
+
+```powershell
+New-Item -ItemType Directory -Force -Path `
+  "$HOME\JobHunt\jobs", `
+  "$HOME\JobHunt\output", `
+  "$HOME\JobHunt\discovery\config", `
+  "$HOME\JobHunt\discovery\state", `
+  "$HOME\JobHunt\discovery\output"
 ```
 
 ### 3. Build your Master Career Document
@@ -162,23 +175,41 @@ If you already have a long-form career document, point Claude at it and the buil
 
 ### 4. Configure job discovery
 
+Linux / macOS / Git Bash:
+
 ```bash
 cd discovery
 python3 -m venv venv
-source venv/bin/activate          # Windows: venv\Scripts\activate  (PowerShell or cmd)
+source venv/bin/activate
 pip install -r requirements.txt
 
 # Copy examples into your user-data discovery config dir
+# (For a field-neutral keywords starter instead of the security example, copy ../examples/keywords.example.yaml)
 cp config/companies.example.yaml ~/JobHunt/discovery/config/companies.yaml
 cp config/keywords.example.yaml  ~/JobHunt/discovery/config/keywords.yaml
 cp config/filters.example.yaml   ~/JobHunt/discovery/config/filters.yaml
 ```
 
+Windows (PowerShell):
+
+```powershell
+cd discovery
+py -3 -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# Copy examples into your user-data discovery config dir
+# (For a field-neutral keywords starter instead of the security example, copy ..\examples\keywords.example.yaml)
+Copy-Item config\companies.example.yaml "$HOME\JobHunt\discovery\config\companies.yaml"
+Copy-Item config\keywords.example.yaml  "$HOME\JobHunt\discovery\config\keywords.yaml"
+Copy-Item config\filters.example.yaml   "$HOME\JobHunt\discovery\config\filters.yaml"
+```
+
 Customize:
 
 - `companies.yaml` - target companies grouped by tier, each with its ATS slug
-- `keywords.yaml` - title keywords, scoring weights, JobSpy board settings
-- `filters.yaml` - anti-target patterns (can be regenerated from MCD via `/sync-filters`)
+- `keywords.yaml` - title keywords, location rules, scoring weights, and JobSpy board settings (see [Adapting to your field](#adapting-to-your-field) if you are not targeting US-remote security roles)
+- `filters.yaml` - anti-target patterns. **Build your Master Career Document first (step 3)** so it includes your `Anti-Target Lanes` section, then run `/sync-filters` in Claude Code to generate `<discovery.config_dir>/filters.yaml` from your MCD instead of keeping the security example patterns. Re-running `/sync-filters` preserves any hand-tuned match strings on existing MCD-backed patterns, flags patterns with no matching MCD anti-target as orphaned rather than deleting them automatically, and always shows the full generated file and asks for confirmation before writing (use `/sync-filters --check` for read-only drift detection).
 
 Verify your slugs resolve:
 
@@ -196,9 +227,37 @@ python main.py -v         # verbose logging
 
 Every run writes a new `~/JobHunt/discovery/output/digest-YYYY-MM-DD-HHMMSS.md`, so a second scan on the same day never overwrites the first (the first scan already marked its jobs as seen). `--dry-run` writes `dryrun-YYYY-MM-DD-HHMMSS.md` instead, which `/backfill` ignores. The scan prints the exact path.
 
-### 5. Generate resumes and track applications
+### 5. First run
 
-From Claude Code, use the orchestration commands. See the commands reference below.
+Before running `/apply`, confirm all three prerequisites are in place:
+
+- **Your Master Career Document** from step 3, at the `mcd_path` configured in `config.yaml`.
+- **`pdflatex`** on your `PATH` (see [Detailed setup: LaTeX](#detailed-setup-latex)).
+- **[Bun](https://bun.sh)** on your `PATH` (`/apply` verifies `bun`, `pdflatex`, and `bun tools/sync-ats.ts check` before doing anything else, and gates every resume on `bun tools/validate.ts`).
+
+Then launch Claude Code from the repo root and walk through one role end to end:
+
+1. **Discover matches:** run `/discover`. It executes `discovery/main.py`, writes a new `<discovery.digest_dir>/digest-YYYY-MM-DD-HHMMSS.md`, and prints header stats plus the top 10 new matches by score with their URLs. (If you already have a posting URL, you can skip `/discover` and pass the URL directly to `/apply`.)
+2. **Pick a role and tailor:** run `/apply <url>` (or `/apply <company>` to look up a match from the latest digest, or `/apply <path-to-saved-JD>`). `/apply` checks `<applications_file>` for duplicates, fetches the job description (or reads it from `board-descriptions.json` if `/discover` already cached it), saves `<jd_dir>/Job_Description-<Company>-<Role>.md`, and pauses for your confirmation before invoking `ats-resume-writer`. After you confirm, it generates the `.tex` files (stopping to ask if it hits an anti-target or stretch fit), compiles both with `pdflatex`, validates them with `bun tools/validate.ts`, exports plain text with `bun tools/export-text.ts`, and adds a `queued` row to `## Queued` in `<applications_file>` (creating the tracker from `applications.template.md` on first use).
+3. **Inspect `<output_dir>`** (default `~/JobHunt/output/`): six files appear for the role:
+   - `Resume-<Name>-<Company>-<Role>.pdf`, `.tex`, and `.txt`
+   - `CoverLetter-<Name>-<Company>-<Role>.pdf`, `.tex`, and `.txt`
+   LaTeX auxiliary files (`.aux`, `.log`, `.out`, `.toc`, `.fls`, `.fdb_latexmk`) are cleaned up automatically.
+4. **Submit and update the tracker:** review the PDF (and use the `.txt` export for portals that parse plain text better), apply on the company's portal, then run `/submitted <company>` to move the row to `## In Process` (`applied`) and relocate the resume and cover files into `<output_dir>/applied/`. If you decide not to apply, run `/decline <company> [reason]` instead to move the row to `## Declined` (`withdrew`) and delete the generated resume and cover files while keeping the JD.
+
+## Adapting to your field
+
+The tracked examples in `discovery/config/*.example.yaml` are tuned for a US-remote principal security search. If you copy `discovery/config/keywords.example.yaml` unchanged for a non-security, on-site/hybrid, or non-US search, discovery will return near-zero matches.
+
+Start from [`examples/keywords.example.yaml`](examples/keywords.example.yaml) (a neutral starter config) and adjust these five groups of keys in `keywords.yaml` first:
+
+1. **`match_rules.domain_keywords_in_title`** - every matched title must contain at least one entry (case-insensitive substring match). Replace the sample terms with your target roles and specialties. When `jobspy.search_term` is omitted, JobSpy also auto-builds its search query from the first four entries here.
+2. **`match_rules.tier_keywords_in_title`** - when non-empty, every matched title must also contain at least one seniority keyword (`principal`, `staff`, `senior`, etc.). Replace with your field's level markers, or set to `[]` if titles in your field do not use seniority prefixes (for example "Registered Nurse" or "Accountant").
+3. **`match_rules.require_remote` and `match_rules.required_location_regex`** - `discovery/config/keywords.example.yaml` sets `require_remote: true` and restricts remote postings to the US. Set `require_remote: false` for on-site and hybrid roles, or keep `require_remote: true` and add `match_rules.local_location_regex` to allow local on-site postings alongside remote ones. Comment out or replace `required_location_regex` for your own work-authorization region.
+4. **`match_rules.title_exclusions`** - whole-word/phrase exclusions for levels or specialties you want to drop (list plural forms explicitly, such as `intern` and `interns`).
+5. **`scoring.title_bonus` and `scoring.tier_bonus`** - replace security title bonuses with your target titles so the best fits sort to the top, and match the keys in `tier_bonus` to the tier names you define in `companies.yaml` (keeping `board_match` for JobSpy results).
+
+Also update `jobspy.location` (and `jobspy.country_indeed` if using Indeed) to your target geography, replace `companies.yaml` with employers in your field (using `/ingest` for employers whose ATS is not supported), and run `/sync-filters` after building your MCD so `filters.yaml` reflects your own anti-targets instead of the security example.
 
 ## The Master Career Document
 
@@ -223,10 +282,10 @@ Build the MCD once. Maintain it as a living document. Update it when you take a 
 | `/ingest <urls \| file>` | Feed manually-found postings (LinkedIn, recruiter emails, etc.) through the same filter + score + candidate pipeline as discovery. Separate digest, read-only against the tracker. |
 | `/backfill [--days N] [--limit N] [--min-score N] [--max-score N]` | Walk back over past digests for matched jobs never logged to the tracker. For casting a wider net or filling gaps when new postings are light. |
 | `/apply <url \| company \| JD path>` | End-to-end: fetch JD, check the tracker for duplicates, run lane-fit and anti-target checks, tailor resume and cover letter, compile, gate on the validator, export plain text, log application into `## Queued` as `queued`. |
-| `/submitted <company> [role hint]` | Move a `queued` row to `## In Process` with status `applied` after you submit via the company portal. Also relocates the resume and cover letter files (`.pdf`, `.tex`, `.txt`) into `output/applied/`. |
+| `/submitted <company> [role hint]` | Move a `queued` row to `## In Process` with status `applied` after you submit via the company portal. Also relocates the resume and cover letter files (`.pdf`, `.tex`, `.txt`) into `<output_dir>/applied/`. |
 | `/decline <company> [reason]` | Move a `queued` row to `## Declined` with status `withdrew` when you decide not to pursue it (posting closed, role turned out to be part-time, etc.). Deletes the resume and cover letter files; keeps the JD. |
-| `/triage [--limit N] [--days N]` | Classify recent mail in the job-hunt inbox, update tracker status forward along the state machine, move rows across sections as state transitions, schedule interviews on calendar. |
-| `/sync-filters [--check]` | Regenerate `discovery/config/filters.yaml` from the MCD's Anti-Target Lanes section (or check drift only). |
+| `/triage [--limit N] [--days N]` | Classify recent mail in the job-hunt inbox, update tracker status forward along the state machine, move rows across sections as state transitions, and schedule interviews on calendar (if a Google Calendar connector is available). Requires a Gmail connector (claude.ai connector or MCP server) plus `gmail.enabled: true` and `gmail.account` set in `config.yaml`. |
+| `/sync-filters [--check]` | Derive `<discovery.config_dir>/filters.yaml` from the MCD's Anti-Target Lanes section (run after building or updating your MCD; `--check` reports drift only). Preserves hand-tuned match strings on existing MCD-backed patterns, flags orphaned patterns instead of deleting them, and asks for confirmation before writing. |
 
 `/apply` stops and asks you before going on when:
 
@@ -259,7 +318,7 @@ Plus one status set directly by `/apply` when the MCD anti-target check refuses:
 
 **Commands that move rows across sections:**
 - `/apply` appends new rows to `## Queued` (or `## Declined` if the anti-target check refuses)
-- `/submitted <company>` moves a row from `## Queued` to `## In Process` (status `queued -> applied`) and relocates the resume and cover PDFs into `output/applied/`
+- `/submitted <company>` moves a row from `## Queued` to `## In Process` (status `queued -> applied`) and relocates the resume and cover files (`.pdf`, `.tex`, `.txt`) into `<output_dir>/applied/`
 - `/decline <company> [reason]` moves a row from `## Queued` to `## Declined` (status `queued -> withdrew`) and deletes the resume and cover files
 - `/triage` fast-forwards status from inbox mail and moves rows across section boundaries automatically (ack -> In Process; rejection -> Rejected)
 - Hand-edits are welcome - plain markdown. If you hand-edit a row into `## Declined`, delete the resume + cover files yourself or run `/decline` instead of editing manually
@@ -270,7 +329,25 @@ Plus one status set directly by `/apply` when the MCD anti-target check refuses:
 **Current state:** Queued 17 | In Process 22 | Rejected 10 | Declined 58 | **Total 107** | Updated 2026-04-22
 ```
 
-Refresh it manually with `python3 discovery/update_tracker_stats.py`. For auto-update, add a `PostToolUse` hook to `.claude/settings.local.json` that fires whenever `applications.md` is touched via Edit/Write:
+Refresh it manually from the repo root (portable default across Linux, macOS, and Windows; uses the discovery venv so `PyYAML` is available to read `applications_file` from `config.yaml`):
+
+Linux / macOS / Git Bash:
+
+```bash
+discovery/venv/bin/python discovery/update_tracker_stats.py          # update in place
+discovery/venv/bin/python discovery/update_tracker_stats.py --check  # print counts without writing
+```
+
+Windows (PowerShell):
+
+```powershell
+discovery\venv\Scripts\python.exe discovery\update_tracker_stats.py          # update in place
+discovery\venv\Scripts\python.exe discovery\update_tracker_stats.py --check  # print counts without writing
+```
+
+The script is idempotent, so re-runs on unchanged state are safe.
+
+**Optional auto-update hook (Unix-only: Linux / macOS):** if you want Claude Code to refresh the stats line automatically whenever `applications.md` is touched via Edit/Write, add a `PostToolUse` hook to `.claude/settings.local.json`. This hook uses POSIX shell syntax, `jq`, `grep`, and forward-slash path matching, so it does not run natively in Windows PowerShell or `cmd.exe` (use the manual command above on Windows):
 
 ```json
 {
@@ -279,18 +356,37 @@ Refresh it manually with `python3 discovery/update_tracker_stats.py`. For auto-u
       "matcher": "Edit|Write",
       "hooks": [{
         "type": "command",
-        "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | grep -qF '/applications.md' && python3 /absolute/path/to/jobhunter-framework/discovery/update_tracker_stats.py 2>/dev/null || true"
+        "command": "jq -r '.tool_input.file_path // .tool_response.filePath // empty' | grep -qF '/applications.md' && /absolute/path/to/jobhunter-framework/discovery/venv/bin/python /absolute/path/to/jobhunter-framework/discovery/update_tracker_stats.py 2>/dev/null || true"
       }]
     }]
   }
 }
 ```
 
-Adjust the absolute path to match your clone. The script is idempotent, so re-runs on unchanged state are safe.
+Adjust the absolute path to match your clone.
 
 The discovery scanner uses rows with terminal status (`rejected`, `withdrew`, `declined_anti_target`) as a durable skip list regardless of which section they live in, so roles you have already declined will not resurface even if the state file gets cleared.
 
 ## Discovery details
+
+### CLI reference
+
+Run `discovery/main.py` from the `discovery/` directory with the virtual environment active (or invoke `discovery/venv/bin/python` / `discovery\venv\Scripts\python.exe` directly):
+
+| Flag | Purpose |
+|---|---|
+| *(none)* | Full scan across configured ATS boards (and JobSpy if enabled), writes `digest-YYYY-MM-DD-HHMMSS.md`, updates `seen-jobs.json`, `candidate-companies.json`, and `board-descriptions.json`. |
+| `--dry-run` | Run a scan without updating state files; writes `dryrun-YYYY-MM-DD-HHMMSS.md` (ignored by `/backfill`). Can also combine with `--ingest` to skip updating `candidate-companies.json`. |
+| `--verify` | Check every company slug in `companies.yaml` against its ATS API and print counts (`OK` / `EMPTY/404`), then exit without writing a digest or updating state. |
+| `--ingest <path>` | Process manually-supplied postings from a JSON array file through the same anti-target, filter, scoring, and candidate-tracking pipeline; writes `ingest-YYYY-MM-DD-HHMMSS.md`. Does not touch `seen-jobs.json` or `applications.md`. |
+| `--backfill` | Walk past `digest-*.md` files (ignoring `dryrun-*`) for matched jobs never logged to `applications.md` at any status; writes `backfill-YYYY-MM-DD-HHMMSS.md`. Read-only against state and tracker. |
+| `--days N` | With `--backfill`: lookback window in days (default `30`; `0` = all time). |
+| `--limit N` | With `--backfill`: maximum results written to the backfill digest (default `30`). |
+| `--min-score N` | With `--backfill`: only include jobs with highest-ever score `>= N`. |
+| `--max-score N` | With `--backfill`: only include jobs with highest-ever score `<= N`. |
+| `--normalize-url <url>` | Print the canonical form of `<url>` and exit (no config or state required). Used by slash commands for consistent URL matching. |
+| `--config <path>` | Override the path to framework `config.yaml` (default: `../config.yaml` relative to `discovery/main.py`). |
+| `-v`, `--verbose` | Enable debug-level logging. |
 
 ### Company configuration
 
@@ -449,7 +545,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-319 tests cover all 6 scrapers (mocked), filter and scoring logic, state management (atomic writes, unreadable-state refusal, seen-id refresh), digest writing (unique names, dry-run isolation, UTF-8), cross-source deduplication, URL canonicalization, ingest filter rejection reasons (including local on-site allow-regex short-circuit), tracker parsing across the four-section Queued/In Process/Rejected/Declined layout, and JobSpy field mapping. The suite never touches the network: `tests/conftest.py` makes any real socket connection fail the test.
+The Python test suite covers all 6 scrapers (mocked), filter and scoring logic, state management (atomic writes, unreadable-state refusal, seen-id refresh), digest writing (unique names, dry-run isolation, UTF-8), cross-source deduplication, URL canonicalization, ingest filter rejection reasons (including local on-site allow-regex short-circuit), tracker parsing across the four-section Queued/In Process/Rejected/Declined layout, and JobSpy field mapping. The suite never touches the network: `tests/conftest.py` makes any real socket connection fail the test.
 
 The Bun side has its own tests, run from the repo root:
 
@@ -508,6 +604,7 @@ jobhunter-framework/
 │   └── *.test.ts                    # bun test tools/
 ├── examples/
 │   ├── career-document.example.md   # fictional MCD: nurse with a career break
+│   ├── keywords.example.yaml        # field-neutral starter keywords config
 │   └── resume.example.tex           # resume generated from it
 ├── docs/
 │   ├── mcd-conventions.md           # MCD markers the writer reads
@@ -535,7 +632,7 @@ Planned, no committed date:
 
 - [ ] Workday ATS support (largest current gap; many enterprise postings live there)
 - [ ] Expanded integration tests (recorded ATS fixtures, end-to-end command flows)
-- [ ] Annotated screenshots, worked examples, getting-started tour
+- [ ] Annotated screenshots and additional worked examples
 
 If a gap blocks your use, open an issue describing the role you wanted to pursue and the surface that failed. PRs welcome.
 

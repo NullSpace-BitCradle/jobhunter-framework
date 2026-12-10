@@ -3,7 +3,7 @@
 This is a unified job-hunting framework with four integrated capabilities:
 
 1. **Career Document Builder** (`.claude/agents/career-doc-builder.md`) - interactive interview that produces a Master Career Document (MCD)
-2. **Job Discovery** (`discovery/main.py`) - Python CLI that scans target company ATS platforms and job boards (LinkedIn, Indeed, Glassdoor via python-jobspy) and writes a ranked digest. Cross-source deduplication prefers ATS results over board-sourced duplicates. Board aggregation is configured in the `jobspy` section of `discovery/config/keywords.yaml`.
+2. **Job Discovery** (`discovery/main.py`) - Python CLI that scans target company ATS platforms and job boards (LinkedIn, Indeed, Glassdoor via python-jobspy) and writes a ranked digest. Cross-source deduplication prefers ATS results over board-sourced duplicates. Board aggregation is configured in the `jobspy` section of `<discovery.config_dir>/keywords.yaml` (standalone default `discovery/config/keywords.yaml`).
 3. **Resume Writer** (`.claude/agents/ats-resume-writer.md`) - generates ATS-optimized LaTeX resumes and cover letters from an MCD plus a job description
 4. **Orchestration** (`.claude/commands/`) - slash commands that chain the other three together and handle application tracking + inbox triage
 
@@ -16,7 +16,7 @@ A user-local `config.yaml` at the repo root (gitignored) defines where personal 
 - `output_dir` - where generated resumes and cover letters land
 - `applications_file` - the applications tracker
 - `discovery.config_dir`, `discovery.state_file`, `discovery.digest_dir` - discovery runtime paths
-- `gmail.enabled`, `gmail.account` - inbox triage (phase 3+)
+- `gmail.enabled`, `gmail.account` - inbox triage via `/triage` (requires a Gmail connector)
 
 Every command and the discovery tool read this file at startup. `config.example.yaml` in the repo root is the tracked template; copy to `config.yaml` and customize.
 
@@ -26,7 +26,7 @@ Every command and the discovery tool read this file at startup. `config.example.
 - **`/ingest <urls|file>`** - feed manually-found postings through the same filter / score / candidate-tracking pipeline as /discover. Use when the user finds roles outside the normal discovery surface (LinkedIn browsing, recruiter emails, referrals). Writes a separate ingest digest. Read-only against the applications tracker.
 - **`/backfill [--days N] [--limit N] [--min-score N] [--max-score N]`** - walk back over past digests and surface matched jobs never logged to the tracker at any status. Useful when new postings are light or the user wants to cast a wider net. Exclusion uses both URL and (company, title) so historical LinkedIn-URL digest entries correctly match ATS-URL tracker rows for the same role. Read-only.
 - **`/apply <url|company>`** - end-to-end pipeline for a single role: fetch the JD, check the tracker for duplicates, invoke the resume writer, compile, gate on the zero-fabrication validator, export plain text, log the application into `## Queued` as `queued`. Use when the user asks to apply for a specific role or to "do the whole thing" for a URL or digest entry. The row stays in `## Queued` until the user actually submits via the company portal - `/submitted` or `/triage` (on ack) promotes it to `## In Process`.
-- **`/submitted <company>`** - flip a `queued` tracker row to `applied` and move it from `## Queued` to `## In Process` after the user has hit Submit on the company portal. Also moves the resume and cover letter PDFs into `output/applied/`. Use when no ack email is expected or when the user wants the tracker accurate immediately.
+- **`/submitted <company>`** - flip a `queued` tracker row to `applied` and move it from `## Queued` to `## In Process` after the user has hit Submit on the company portal. Also moves the resume and cover letter files (`.pdf`, `.tex`, `.txt`) into `<output_dir>/applied/` (default `output/applied/`). Use when no ack email is expected or when the user wants the tracker accurate immediately.
 - **`/decline <company> [reason]`** - remove a queued row the user decided NOT to pursue. Moves the row from `## Queued` to `## Declined` with status `withdrew`, and deletes the resume + cover letter files (keeps the JD). Use when the posting closes, turns out to be part-time, or the user otherwise refuses to apply before submission.
 - **`/triage`** - classify recent mail in the job-hunt inbox, update the applications tracker, and schedule interviews on the job-hunt calendar. Also moves rows across sections as status transitions (queued -> ack -> In Process; any -> rejected -> Rejected). Use when the user asks to check their job-search inbox, triage recruiter mail, or process interview invites.
 - **`/sync-filters`** - regenerate the discovery anti-target filters from the MCD's Anti-Target Lanes section. Use when the user has updated their MCD's anti-targets, or to check for drift between the MCD and the discovery filter config.
@@ -75,7 +75,7 @@ When asked to scan for new job postings, run:
 cd discovery && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" main.py; }
 ```
 
-Each run writes a new `discovery/output/digest-YYYY-MM-DD-HHMMSS.md` (`--dry-run` writes `dryrun-...md`; it never overwrites an earlier digest). State (seen-job IDs for dedup) is kept in `discovery/state/seen-jobs.json`. Subsequent runs only surface genuinely new postings.
+Each run writes a new `<discovery.digest_dir>/digest-YYYY-MM-DD-HHMMSS.md` (`--dry-run` writes `dryrun-...md`; it never overwrites an earlier digest; standalone default `discovery/output/`). State (seen-job IDs for dedup) is kept in `<discovery.state_file>` (standalone default `discovery/state/seen-jobs.json`). Subsequent runs only surface genuinely new postings.
 
 ## Hard constraints
 

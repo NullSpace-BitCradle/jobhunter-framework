@@ -1,0 +1,113 @@
+# THIS IS A NEUTRAL STARTER EXAMPLE. Copy this file to your discovery config
+# directory as `keywords.yaml` (default: ~/JobHunt/discovery/config/keywords.yaml)
+# and replace the sample role keywords, scoring bonuses, and location settings
+# with terms that match your own field and seniority.
+#
+# Keyword matching rules. A job matches if:
+#   1. Title contains at least one `tier_keywords_in_title` entry (skipped if empty)
+#   2. Title contains at least one `domain_keywords_in_title` entry
+#   3. Title contains none of the `title_exclusions`
+#   4. If require_remote: true, location or remote flag indicates remote
+#      (or matches `local_location_regex` when set)
+#
+# Matching is case-insensitive. `tier_keywords_in_title` and
+# `domain_keywords_in_title` match as substrings; `title_exclusions` match whole
+# words or phrases only ("intern" does not exclude "Internal", and does not
+# exclude "Interns" - list plural forms you want excluded).
+
+match_rules:
+  # Leave empty ([]) if job titles in your field do not use seniority prefixes
+  # (e.g., "Registered Nurse", "Operations Coordinator", "Accountant").
+  # Add level markers if you only want titles at specific levels:
+  # tier_keywords_in_title:
+  #   - senior
+  #   - lead
+  #   - manager
+  #   - director
+  tier_keywords_in_title: []
+
+  # Replace these sample keywords with titles and specialties in your field.
+  # Every matched posting's title must contain at least one entry here.
+  domain_keywords_in_title:
+    - operations
+    - program manager
+    - project manager
+    - coordinator
+
+  # Whole-word/phrase exclusions for levels or specialties you want to skip.
+  title_exclusions:
+    - intern
+    - internship
+    - interns
+    - entry level
+
+  # Set to false to allow on-site, hybrid, and remote roles.
+  # Set to true to require remote (optionally pair with local_location_regex
+  # and/or required_location_regex below).
+  require_remote: false
+
+  # Optional (used only when require_remote: true): allow on-site/hybrid roles
+  # within your commute area alongside remote roles.
+  # local_location_regex: '\b(chicago|evanston|naperville|il)\b'
+
+  # Optional (used only when require_remote: true): restrict remote roles to a
+  # specific country or region (for work-authorization constraints).
+  # required_location_regex: '\b(united states|usa|u\.?s\.?a?\.?|north america)\b|(?:^|[,\s\-/])us(?=$|[,\s\-/])'
+
+# JobSpy: job-board aggregator search (LinkedIn, Indeed, Glassdoor, ZipRecruiter).
+# Disabled by default; review "Responsible use" in README.md before enabling.
+jobspy:
+  enabled: false
+  sites:
+    - linkedin
+    # - indeed
+    # - glassdoor
+    # - zip_recruiter
+  # search_term: override the auto-generated query (built from the first 4
+  # domain_keywords_in_title entries if omitted)
+  # search_term: '"operations manager" OR "program manager" OR "project manager"'
+  location: "Chicago, IL"            # Replace with your city, state, or country
+  results_wanted: 50
+  hours_old: 72                      # Only postings from the last N hours
+  linkedin_fetch_description: false  # Set true for full descriptions (slower)
+  # country_indeed: "USA"            # Required if enabling Indeed outside default
+
+# Scoring: higher score = higher priority in the digest.
+# Freshness adds +3 (posted < 3 days ago) or +1 (< 7 days ago) automatically.
+scoring:
+  # Bonus points for substrings in the job title
+  title_bonus:
+    "program manager": 10
+    "project manager": 8
+    "operations": 6
+    "lead": 4
+    "manager": 4
+
+  # Optional: subtract points for less-preferred title substrings
+  # title_penalty:
+  #   "assistant": 4
+
+  # Optional: bonus or penalty points for substrings in the job description
+  # description_bonus:
+  #   "budget": 3
+  # description_penalty:
+  #   "overnight travel": 5
+
+  # Bonus points by company tier key from companies.yaml (plus board_match for
+  # JobSpy results). Keep these keys aligned with your companies.yaml tiers.
+  tier_bonus:
+    tier_1: 10
+    tier_2: 5
+    tier_3: 2
+    board_match: 3
+
+  # Optional: extra points for specific target companies (substring match)
+  # company_bonus:
+  #   "Acme": 8
+
+  # Optional: work-mode preference (remote > hybrid > on_site).
+  # Omit this block to leave work-mode scoring off.
+  # location_mode_bonus:
+  #   remote: 5
+  #   hybrid: 2
+  #   on_site: 0
