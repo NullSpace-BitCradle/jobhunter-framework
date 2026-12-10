@@ -66,10 +66,8 @@ _ATS_HOSTS: list[tuple[str, str, re.Pattern]] = [
 ]
 
 # Slugs that look like path segments of the ATS itself, not company slugs.
-# Filter these out to avoid false positives. Compared case-insensitively; a
-# bare API version ("v1", "v3") is also never a slug.
+# Filter these out to avoid false positives. Compared case-insensitively.
 _SLUG_FALSE_POSITIVES = {"embed", "v1", "v2", "api", "boards", "jobs", "postings", "j"}
-_API_VERSION_RE = re.compile(r"v\d+")
 
 # Greenhouse embed URLs carry the board in the query: /embed/job_app?for=<slug>
 _GREENHOUSE_EMBED_HOSTS = frozenset({
@@ -95,7 +93,6 @@ def _is_slug_candidate(slug: str) -> bool:
     low = slug.lower()
     return (
         low not in _SLUG_FALSE_POSITIVES
-        and _API_VERSION_RE.fullmatch(low) is None
         and is_safe_ats_id(slug)
     )
 
