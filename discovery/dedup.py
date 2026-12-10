@@ -83,12 +83,75 @@ def _key(job: Job) -> tuple[str, str]:
     return (normalize_company(job.company or ""), normalize_title(job.title or ""))
 
 
+# ---------------------------------------------------------------------------
+# Location compatibility. The cross-source key is company + title only, so a
+# London on-site ATS posting and a US-remote board posting of the same role
+# share a key even though they are different jobs. Before dropping a board
+# copy in favour of an ATS copy we check the two locations can describe the
+# same posting.
+# ---------------------------------------------------------------------------
+
+_US_STATE_CODES = frozenset(
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
+    "MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split()
+)
+
+# (pattern, canonical token) pairs applied to the lowercased location text.
+_GEO_SYNONYMS = (
+    (re.compile(r"\bunited states(?: of america)?\b|\bu\.s\.a?\.?(?=\W|$)|\busa\b|\bus\b"), " us "),
+    (re.compile(r"\bunited kingdom\b|\bu\.k\.?(?=\W|$)|\bgreat britain\b|\bengland\b|\bgb\b"), " uk "),
+)
+
+# Words that carry no geography: work arrangement, filler, and prefixes that
+# many different places share ("San Francisco" vs "San Diego", "New York" vs
+# "New Jersey").
+_GEO_STOPWORDS = frozenset({
+    "remote", "hybrid", "onsite", "on", "site", "in", "and", "the", "of", "or",
+    "area", "metropolitan", "greater", "metro", "work", "from", "home",
+    "anywhere", "distributed", "city", "region", "office", "based",
+    "new", "san", "los", "las", "north", "south", "east", "west", "united",
+})
+
+
+def _geo_tokens(location: str | None) -> frozenset[str]:
+    """Geography words of a location string ("Remote - US" -> {"us"}).
+
+    A US state code ("Austin, TX") also adds the "us" token, so a board row
+    that reports a city still matches an ATS row that says "Remote - US".
+    Returns an empty set when the text names no place at all ("Remote").
+    """
+    text = location or ""
+    extra: set[str] = set()
+    if any(code in _US_STATE_CODES for code in re.findall(r"\b[A-Z]{2}\b", text)):
+        extra.add("us")
+    low = text.lower()
+    for pattern, token in _GEO_SYNONYMS:
+        low = pattern.sub(token, low)
+    words = {w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1}
+    return frozenset(words | extra)
+
+
+def _locations_compatible(a: Job, b: Job) -> bool:
+    """True when two postings' locations could describe the same job.
+
+    Unknown or place-less locations ("", "Remote") are compatible with
+    anything, so the "prefer the ATS copy" behaviour is unchanged whenever
+    there is nothing to contradict it. Otherwise the two must share at least
+    one geography token.
+    """
+    ga, gb = _geo_tokens(a.location), _geo_tokens(b.location)
+    if not ga or not gb:
+        return True
+    return bool(ga & gb)
+
+
 def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:
     """Remove duplicates, preferring direct ATS postings over board listings.
 
     * A board job is dropped when a non-board (ATS) job has the same normalized
-      company AND title: the ATS copy has the richer description and the direct
-      apply link.
+      company AND title AND a compatible location: the ATS copy has the richer
+      description and the direct apply link. A London on-site ATS posting does
+      not swallow a US-remote board posting of the same title.
     * A job whose `id` already appeared is dropped (the same board posting
       comes back from the main search and from each `local_searches` pass).
     * Distinct jobs from the SAME source are all kept even when their titles
@@ -98,7 +161,10 @@ def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:
 
     Input order is preserved.
     """
-    ats_keys = {_key(j) for j in jobs if j.source != "board"}
+    ats_by_key: dict[tuple[str, str], list[Job]] = {}
+    for j in jobs:
+        if j.source != "board":
+            ats_by_key.setdefault(_key(j), []).append(j)
     seen_ids: set[str] = set()
     result: list[Job] = []
     dupes_removed = 0
@@ -107,7 +173,9 @@ def deduplicate_cross_source(jobs: list[Job]) -> list[Job]:
         if job.id in seen_ids:
             dupes_removed += 1
             continue
-        if job.source == "board" and _key(job) in ats_keys:
+        if job.source == "board" and any(
+            _locations_compatible(ats, job) for ats in ats_by_key.get(_key(job), ())
+        ):
             dupes_removed += 1
             logger.debug("Dedup: dropping board duplicate '%s' at '%s' (ATS version kept)",
                          job.title, job.company)
