@@ -165,10 +165,100 @@ class TestCrossSourceLocationCompatibility:
         ]
         assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
 
-    def test_unspecified_ats_location_still_prefers_ats(self):
+    def test_placeless_ats_copy_does_not_swallow_a_board_copy_with_a_place(self):
+        # The board copy may be the only one that satisfies required_location_regex.
         jobs = [
-            self._at("greenhouse:wiz:1", "ats", "Remote"),
-            self._at("jobspy:linkedin:2", "board", "London, UK"),
+            self._at("greenhouse:wiz:1", "ats", "Remote", remote=True),
+            self._at("jobspy:linkedin:2", "board", "Remote, United States", remote=True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_blank_ats_location_does_not_swallow_a_board_copy_with_a_place(self):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", "", remote=None),
+            self._at("jobspy:linkedin:2", "board", "Remote, United States", remote=True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_bare_remote_board_copy_matches_a_remote_ats_copy(self):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", "Remote - US", remote=True),
+            self._at("jobspy:linkedin:2", "board", "Remote", remote=True),
+        ]
+        assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
+
+    @pytest.mark.parametrize("ats_loc,ats_remote", [
+        ("London, UK", False),
+        ("Austin, TX, United States", False),
+        ("Austin, TX (Hybrid)", False),
+        ("Remote - Austin, TX (Hybrid)", True),   # hybrid text beats a stray remote flag
+        ("", None),
+    ])
+    def test_bare_remote_board_copy_is_not_swallowed_by_an_onsite_or_hybrid_ats_copy(self, ats_loc, ats_remote):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", ats_loc, remote=ats_remote),
+            self._at("jobspy:linkedin:2", "board", "Remote", remote=True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    @pytest.mark.parametrize("ats_loc,ats_remote,board_loc", [
+        ("Austin, TX, United States", False, "Remote, US"),
+        ("Austin, TX (Hybrid)", False, "Remote - Austin, TX, US"),
+        ("London, UK", False, "Remote - US / UK"),
+    ])
+    def test_onsite_ats_copy_does_not_swallow_a_remote_board_posting(self, ats_loc, ats_remote, board_loc):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", ats_loc, remote=ats_remote),
+            self._at("jobspy:linkedin:2", "board", board_loc, remote=True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_remote_ats_copy_does_not_swallow_an_onsite_board_posting(self):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", "Remote - US", remote=True),
+            self._at("jobspy:linkedin:2", "board", "Austin, TX, US", remote=False),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_dedup_then_match_location_keeps_one_copy(self):
+        """Both-copies-lost regression: the survivor set must contain a job that
+        passes a require_remote + US-regex location filter."""
+        from main import match_location
+        rules = {"require_remote": True, "required_location_regex": r"\b(us|usa|united states)\b"}
+        for ats_loc, ats_remote in (("Austin, TX, United States", False), ("Remote", True), ("", None)):
+            jobs = [
+                self._at("greenhouse:wiz:1", "ats", ats_loc, remote=ats_remote),
+                self._at("jobspy:linkedin:2", "board", "Remote, United States", remote=True),
+            ]
+            assert any(match_location(j, rules) for j in deduplicate_cross_source(jobs)), ats_loc
+
+    @pytest.mark.parametrize("ats_loc,board_loc", [
+        ("Toronto, CA", "Chicago, CA, USA"),
+        ("Berlin, DE", "Wilmington, DE, USA"),
+        ("Tel Aviv, IL", "Chicago, IL, USA"),
+        ("Bogota, CO", "Denver, CO, USA"),
+        ("Remote - UK Only", "Remote - US Only"),
+        ("Remote - South America", "Remote - North America"),
+        ("York, UK", "New York, NY, US"),
+    ])
+    def test_geography_collisions_keep_both_copies(self, ats_loc, board_loc):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", ats_loc, remote=False if "Remote" not in ats_loc else True),
+            self._at("jobspy:linkedin:2", "board", board_loc, remote=False if "Remote" not in board_loc else True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_same_place_with_qualifier_words_still_dedups(self):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", "Remote - US Only", remote=True),
+            self._at("jobspy:linkedin:2", "board", "Remote, United States (Flexible)", remote=True),
+        ]
+        assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
+
+    def test_new_york_variants_still_dedup(self):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", "New York, NY", remote=False),
+            self._at("jobspy:linkedin:2", "board", "New York City, NY, US", remote=False),
         ]
         assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
 
