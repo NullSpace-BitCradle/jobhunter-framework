@@ -17,11 +17,17 @@
 //               cache trees are never readable: a resume could print them into
 //               the PDF.
 //        OUTPUT allowed: job.<aux|log|out|...> at the top level of the temp dir.
-//   2. The PDF scan (pdf-inspect.ts): no script, launch, attachment or odd link.
+//   2. The PDF scan (pdf-inspect.ts): no script, launch, attachment or odd link, and
+//      nothing that makes the extracted text differ from the page (white, invisible
+//      or tiny text, /ActualText, Type3 fonts, a ToUnicode map that rewrites digits).
 //   3. The validator on what the reader sees. The career-document check runs on
 //      the .tex and on the text extracted from the PDF (pdftotext, or the small
 //      built-in extractor), because TeX can compute numbers the source never
-//      spells out (\number`\x prints 120).
+//      spells out (\number`\x prints 120). The PDF text also gets a stricter number
+//      check (pdf-numbers.ts) that has no "not glued to a letter" exemption.
+//
+// The preamble is locked to the template (tex-guard.ts checkPreamble), so a macro or a
+// package key set there cannot hide a claim from the validator or write a PDF object.
 //
 // Only the PDF is copied back, and only after every gate passed. On any
 // violation nothing is copied and the log is not echoed (TeX error context
@@ -33,8 +39,9 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
-import { extractPdfText, scanPdfActions } from "./pdf-inspect";
-import { findUnsafeTex } from "./tex-guard";
+import { gluedNumberFindings } from "./pdf-numbers";
+import { extractPdfText, scanPdfActions, scanTextHazards } from "./pdf-inspect";
+import { checkPreamble, findUnsafeTex } from "./tex-guard";
 import { validate, type Finding } from "./validate";
 
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -60,6 +67,8 @@ export interface SafeCompileOptions {
   outDir?: string;
   /** Run tex-guard first (default true). Tests turn it off to exercise the later gates alone. */
   guard?: boolean;
+  /** Require the template preamble (default: the same as guard). Test hook, for fixtures that are not résumés. */
+  lockPreamble?: boolean;
   /** TeX roots to allow; default: asked from kpsewhich. */
   roots?: string[] | TexRoots;
   timeoutMs?: number;
@@ -312,18 +321,20 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
   const outDir = resolve(opts.outDir ?? dirname(source));
   if (!existsSync(outDir) || !statSync(outDir).isDirectory()) return fail("input", `output dir does not exist: ${outDir}`);
   const target = join(outDir, `${base}.pdf`);
+  // Look at the source before touching anything: a mistyped path must not delete the
+  // PDF of a good build.
+  let st;
+  try {
+    st = lstatSync(source);
+  } catch (err) {
+    return fail("input", `cannot read ${source}: ${(err as Error).message}`);
+  }
   try {
     // From here on, whatever happens, an older PDF must not outlive this call:
     // it no longer matches the source.
     rmSync(target, { force: true });
   } catch (err) {
     return fail("output", `cannot remove old ${target}: ${(err as Error).message}`);
-  }
-  let st;
-  try {
-    st = lstatSync(source);
-  } catch (err) {
-    return fail("input", `cannot read ${source}: ${(err as Error).message}`);
   }
   if (!st.isFile()) return fail("input", `not a regular file: ${source}`);
   if (st.size > MAX_TEX_BYTES) return fail("input", `file is larger than ${MAX_TEX_BYTES} bytes`);
@@ -344,7 +355,8 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
   }
 
   if (opts.guard !== false) {
-    const findings = findUnsafeTex(bytes.toString("utf8"));
+    const text = bytes.toString("utf8");
+    const findings = [...findUnsafeTex(text), ...(opts.lockPreamble === false ? [] : checkPreamble(text))];
     if (findings.length) {
       return fail("guard", ...findings.map((f) => `${name}:${f.line}: disallowed TeX token ${f.token}`));
     }
@@ -397,6 +409,8 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
 
     const actions = scanPdfActions(readFileSync(pdf));
     if (actions.length) return fail("pdf", "the PDF carries something that runs, fetches or hides data; refused:", ...actions.slice(0, 20));
+    const hazards = scanTextHazards(readFileSync(pdf));
+    if (hazards.length) return fail("pdf", "the text the PDF shows may differ from the text it extracts to; refused:", ...hazards.slice(0, 20));
 
     if (check) {
       const got = pdfText(pdf, opts.builtinText);
@@ -408,6 +422,9 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
       } catch (err) {
         return fail("pdf-text", `the validator refused the PDF text: ${(err as Error).message}`);
       }
+      // The validator skips a number glued to a letter or comma; in a PDF that is how a hidden
+      // letter turns "x120" into a page that reads "120".
+      pdfFindings.push(...gluedNumberFindings(got.text, [mcd, ...extra]));
       if (pdfFindings.length) {
         return fail("pdf-text", `the text the PDF shows (${got.via}) does not match the .tex checks:`, ...describeFindings("the PDF text", pdfFindings));
       }

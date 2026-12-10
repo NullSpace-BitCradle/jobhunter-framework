@@ -9,6 +9,14 @@
 //                   links to anything but http, https, mailto or tel.
 //   extractPdfText  a small text extractor used when `pdftotext` is not
 //                   installed, so the validator can still read what the PDF shows.
+//   scanTextHazards things that make the extracted text differ from the page: text
+//                   painted white, invisible or tiny, /ActualText, Type3 fonts, and
+//                   a ToUnicode map that turns a digit into something else.
+//
+// Objects are parsed strictly: an object is exactly one value (a dictionary whose
+// keys are names, an array, a number, ...), and `stream` may only follow that one
+// dictionary. A `stream` keyword inside a dictionary used to hide bytes from the
+// scan (a hyperref key such as pdfpagemode wrote it there).
 //
 // Anything this parser cannot decode is reported, never skipped: callers treat
 // a non-empty result as a refusal.
@@ -182,6 +190,44 @@ export function decodeStream(obj: PdfObj): { data?: Buffer; error?: string } {
   return { data };
 }
 
+/** End index of the PDF value that starts at t[i], or -1 if it is not a well-formed value. */
+function valueEnd(t: Tok[], i: number, depth = 0): number {
+  const x = t[i];
+  if (!x || depth > 64) return -1;
+  switch (x.t) {
+    case "name":
+    case "str":
+      return i + 1;
+    case "num":
+      return t[i + 1]?.t === "num" && t[i + 2]?.t === "kw" && (t[i + 2] as { v: string }).v === "R" ? i + 3 : i + 1;
+    case "kw":
+      return /^(?:true|false|null)$/.test(x.v) ? i + 1 : -1;
+    case "aopen": {
+      let j = i + 1;
+      while (t[j] && t[j].t !== "aclose") {
+        j = valueEnd(t, j, depth + 1);
+        if (j < 0) return -1;
+      }
+      return t[j] ? j + 1 : -1;
+    }
+    case "dopen": {
+      let j = i + 1;
+      while (t[j] && t[j].t !== "dclose") {
+        if (t[j].t !== "name") return -1; // a dictionary key is always a name
+        j = valueEnd(t, j + 1, depth + 1);
+        if (j < 0) return -1;
+      }
+      return t[j] ? j + 1 : -1;
+    }
+    default:
+      return -1;
+  }
+}
+
+/** The tokens are exactly one well-formed value (an empty object counts as null). */
+export const wellFormed = (t: Tok[]): boolean => t.length === 0 || valueEnd(t, 0) === t.length;
+const isSingleDictionary = (t: Tok[]): boolean => t[0]?.t === "dopen" && valueEnd(t, 0) === t.length;
+
 export function parsePdf(bytes: Buffer): ParsedPdf {
   const errors: string[] = [];
   const objects: PdfObj[] = [];
@@ -197,12 +243,22 @@ export function parsePdf(bytes: Buffer): ParsedPdf {
       loose.length = Math.max(0, loose.length - 2);
       const obj: PdfObj = { num, tokens: [] };
       let closed = false;
+      let afterStream = false;
       for (let t = lx.next(); t; t = lx.next()) {
         if (t.t === "kw" && t.v === "endobj") {
           closed = true;
           break;
         }
+        if (afterStream) {
+          errors.push(`object ${num}: content after the stream`);
+          afterStream = false;
+        }
         if (t.t === "kw" && t.v === "stream") {
+          if (!isSingleDictionary(obj.tokens)) {
+            errors.push(`object ${num}: stream keyword is not directly after the object's one dictionary`);
+            obj.tokens.push(t);
+            continue;
+          }
           let start = lx.pos;
           if (s[start] === "\r" && s[start + 1] === "\n") start += 2;
           else if (s[start] === "\n" || s[start] === "\r") start += 1;
@@ -222,11 +278,13 @@ export function parsePdf(bytes: Buffer): ParsedPdf {
           }
           obj.stream = Buffer.from(s.slice(start, end), "latin1");
           lx.pos = s.indexOf("endstream", end) + "endstream".length;
+          afterStream = true;
           continue;
         }
         obj.tokens.push(t);
       }
       if (!closed) errors.push(`object ${num}: no endobj`);
+      if (!wellFormed(obj.tokens)) errors.push(`object ${num}: not one well-formed PDF value (stray keyword or non-name dictionary key)`);
       objects.push(obj);
       recent.length = 0;
       continue;
@@ -274,6 +332,7 @@ export function expandObjects(pdf: ParsedPdf): { objects: PdfObj[]; errors: stri
       const lx = new Lexer(body);
       const tokens: Tok[] = [];
       for (let t = lx.next(); t; t = lx.next()) tokens.push(t);
+      if (!wellFormed(tokens)) errors.push(`object ${e.num} (in object stream ${o.num}): not one well-formed PDF value`);
       out.push({ num: e.num, tokens });
     });
   }
@@ -500,4 +559,132 @@ export function extractPdfText(bytes: Buffer): TextResult {
   }
   const text = pieces.join("").replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{2,}/g, "\n\n");
   return { text, errors };
+}
+
+// ---------------------------------------------------------------- text hazards
+
+const WHITE = 0.99;
+const MIN_POINTS = 4; // the smallest size pdfTeX's \tiny gives is 5pt; below 4pt nobody reads it
+// Operators that change the fill colour or alpha through something this scan does not model.
+const UNMODELLED = new Set(["gs", "sh", "cs", "sc", "scn"]);
+
+/**
+ * Ways the text a PDF extractor returns can differ from what a reader sees.
+ * Empty means none of them was found. Reasons are specific enough to show the user.
+ *
+ *  - text painted white (g, rg, k), drawn with a render mode other than fill, or smaller
+ *    than 4pt: the reader does not see it, so the extractor's text is not the page's.
+ *    (A white letter glued to "120" extracts as "x120" and shows as "120".)
+ *  - /ActualText: the PDF says what the text "really" is, and pdftotext believes it.
+ *  - a Type3 font: its glyphs are drawings, so the text codes say nothing about the shapes.
+ *  - a /ToUnicode map that sends a digit code to anything but that digit, or another code to a digit.
+ *
+ * Not covered: form XObjects drawn with `Do` (pdfTeX writes one only for \pdfxform, which
+ * tex-guard blocks), glyph shapes that differ from their font's encoding (needs a font
+ * program; the font commands are blocked), and text hidden under a white rectangle.
+ */
+export function scanTextHazards(bytes: Buffer): string[] {
+  const parsed = parsePdf(bytes);
+  const { objects, errors } = expandObjects(parsed);
+  const found: string[] = errors.map((e) => `PDF could not be fully read: ${e}`);
+  const byNum = new Map(objects.map((o) => [o.num, o]));
+  const toUnicodeSeen = new Set<number>();
+
+  for (const o of objects) {
+    const t = o.tokens;
+    const sub = nameVal(t, "Subtype");
+    if (sub?.t === "name" && sub.v === "Type3") found.push(`object ${o.num}: Type3 font (its glyphs are drawings, not the characters the text codes name)`);
+    if (hasName(t, "ActualText")) found.push(`object ${o.num}: /ActualText (it replaces the extracted text)`);
+    const i = t.findIndex((x) => x.t === "name" && x.v === "ToUnicode");
+    if (i >= 0 && t[i + 1]?.t === "num" && t[i + 2]?.t === "num" && (t[i + 3] as { v?: string })?.v === "R") {
+      const n = (t[i + 1] as { v: number }).v;
+      if (toUnicodeSeen.has(n)) continue;
+      toUnicodeSeen.add(n);
+      const cm = byNum.get(n);
+      const dec = cm && decodeStream(cm);
+      if (!dec?.data) {
+        found.push(`object ${o.num}: unreadable ToUnicode map${dec?.error ? ` (${dec.error})` : ""}`);
+        continue;
+      }
+      // Only codes the font can show: an icon font maps its whole encoding, digits included.
+      const first = nameVal(t, "FirstChar");
+      const last = nameVal(t, "LastChar");
+      const lo = first?.t === "num" ? first.v : 0;
+      const hi = last?.t === "num" ? last.v : 0xffff;
+      for (const [code, str] of parseCMap(dec.data.toString("latin1"))) {
+        if (code < lo || code > hi) continue;
+        const isDigitCode = code >= 0x30 && code <= 0x39;
+        if (isDigitCode ? str !== String.fromCharCode(code) : /\p{Nd}/u.test(str)) {
+          found.push(`object ${o.num}: ToUnicode maps code ${code.toString(16)} to ${JSON.stringify(str)}; digits must map to themselves and nothing else may map to a digit`);
+          break;
+        }
+      }
+    }
+  }
+
+  for (const o of objects) {
+    if (!o.stream) continue;
+    const t = o.tokens;
+    if (hasName(t, "Length1") || hasName(t, "Length2") || hasName(t, "FontFile") || hasName(t, "ObjStm")) continue;
+    const sub = nameVal(t, "Subtype");
+    const type = nameVal(t, "Type");
+    if ((sub?.t === "name" && sub.v === "Image") || (type?.t === "name" && (type.v === "XRef" || type.v === "ObjStm" || type.v === "Metadata"))) continue;
+    if (hasName(t, "FunctionType") || (hasName(t, "N") && hasName(t, "Alternate"))) continue;
+    const dec = decodeStream(o);
+    if (!dec.data) {
+      found.push(`PDF could not be fully read: ${dec.error ?? `object ${o.num}: unreadable stream`}`);
+      continue;
+    }
+    const content = dec.data.toString("latin1");
+    if (!/\bBT\b/.test(content)) continue;
+    found.push(...contentStreamHazards(o.num, content));
+  }
+  return [...new Set(found)];
+}
+
+function contentStreamHazards(objNum: number, content: string): string[] {
+  const found: string[] = [];
+  const where = `object ${objNum}`;
+  interface GState { white: boolean; mode: number; ctm: number }
+  let gs: GState = { white: false, mode: 0, ctm: 1 };
+  const stack: GState[] = [];
+  let fontSize = 10;
+  let tm = 1;
+  let operands: Tok[] = [];
+  const n = (i: number) => {
+    const x = operands[i];
+    return x?.t === "num" ? x.v : NaN;
+  };
+  const allNums = () => operands.length > 0 && operands.every((x) => x.t === "num");
+  const vals = () => operands.map((x) => (x as { v: number }).v);
+  const lx = new Lexer(content);
+  for (let tok = lx.next(); tok; tok = lx.next()) {
+    if (tok.t === "name" && tok.v === "ActualText") found.push(`${where}: /ActualText in the page content (it replaces the extracted text)`);
+    if (tok.t !== "kw") {
+      operands.push(tok);
+      continue;
+    }
+    const op = tok.v;
+    if (op === "q") stack.push({ ...gs });
+    else if (op === "Q") gs = stack.pop() ?? gs;
+    else if (op === "cm") gs.ctm *= Math.hypot(n(2), n(3)) || 1;
+    else if (op === "BT") tm = 1;
+    else if (op === "Tm") tm = Math.hypot(n(2), n(3)) || 1;
+    else if (op === "Tf") {
+      const sz = operands.find((x) => x.t === "num") as { v: number } | undefined;
+      if (sz) fontSize = Math.abs(sz.v);
+    } else if (op === "Tr") gs.mode = n(0);
+    else if (op === "g" && allNums()) gs.white = n(0) >= WHITE;
+    else if (op === "rg" && allNums() && operands.length === 3) gs.white = vals().every((v) => v >= WHITE);
+    else if (op === "k" && allNums() && operands.length === 4) gs.white = vals().every((v) => v <= 1 - WHITE);
+    else if (UNMODELLED.has(op)) found.push(`${where}: fill colour or transparency operator "${op}" is not modelled, so hidden text cannot be ruled out`);
+    else if (op === "Tj" || op === "TJ" || op === "'" || op === '"') {
+      const size = fontSize * tm * gs.ctm;
+      if (gs.white) found.push(`${where}: text painted white`);
+      if (gs.mode !== 0) found.push(`${where}: text drawn with render mode ${gs.mode} (only 0, plain fill, is shown as written)`);
+      if (size < MIN_POINTS) found.push(`${where}: text smaller than ${MIN_POINTS}pt (${size.toFixed(2)}pt)`);
+    }
+    operands = [];
+  }
+  return found;
 }

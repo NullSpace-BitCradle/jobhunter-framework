@@ -190,3 +190,154 @@ describe("extractPdfText", () => {
     expect(extractPdfText(bytes).errors.some((e) => e.includes("cannot inflate"))).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 4 (Opus re-review of round 3)
+// ---------------------------------------------------------------------------
+import { scanTextHazards } from "./pdf-inspect";
+
+describe("a stream keyword is only accepted directly after an object's one dictionary", () => {
+  // Opus finding 2: \hypersetup{pdfpagemode={UseNone stream /OpenAction <</S/JavaScript/JS(app.alert(1))>> endstream ...}}
+  // wrote this into the catalog, and the scan skipped everything after `stream` as if it were stream data.
+  const hidden = "/PageMode /UseNone stream /OpenAction << /S /JavaScript /JS (app.alert(1)) >> endstream /PageLayout /SinglePage";
+
+  test("a `stream` keyword inside the catalog dictionary is refused, not skipped", () => {
+    const found = scanPdfActions(pdf(base(hidden)));
+    expect(found.join("\n")).toContain("stream keyword is not directly after the object's one dictionary");
+  });
+
+  test("the same payload without the stream trick is still found by name", () => {
+    expect(scanPdfActions(pdf(base("/OpenAction << /S /JavaScript /JS (x) >>"))).join("\n")).toContain("/JavaScript");
+  });
+
+  test.each([
+    ["a keyword where a value belongs", "<< /A /B stream >>"],
+    ["a non-name dictionary key", "<< (key) /B >>"],
+    ["a dictionary key with no value", "<< /A >>"],
+    ["two values in one object", "<< /A /B >> << /C /D >>"],
+    ["an unknown keyword", "<< /A frobnicate >>"],
+  ])("refuses %s", (_, dict) => {
+    expect(scanPdfActions(pdf([...base(), dict])).join("\n")).toContain("not one well-formed PDF value");
+  });
+
+  test("content after a stream's endstream (before endobj) is refused", () => {
+    const raw = pdf([...base(), { dict: "<< /Length 3 >>", stream: "abc" }]).toString("latin1").replace("endstream\nendobj", "endstream /OpenAction << /S /JavaScript >>\nendobj");
+    expect(scanPdfActions(Buffer.from(raw, "latin1")).join("\n")).toContain("content after the stream");
+  });
+
+  test("a well-formed stream object, a reference, a nested array and a dictionary all still pass", () => {
+    const bytes = pdf([
+      ...base(),
+      { dict: "<< /Length 3 /Filter [ /ASCIIHexDecode ] /DecodeParms [ null << /K -1 >> ] /Next 3 0 R >>", stream: "abc" },
+      "[ 1 0 R 2.5 -3 (s) <48> /N true false null [ [ ] ] << /X << >> >> ]",
+      "42",
+    ]);
+    expect(scanPdfActions(bytes)).toEqual([]);
+  });
+});
+
+describe("scanTextHazards (Opus findings 1 and 5)", () => {
+  const helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+  const stream = (body: string, extra = "") => ({ dict: `<< /Length ${body.length}${extra} >>`, stream: body });
+  /** One page that shows `content`, with `font` as /F1 (object 5) and `more` objects after it. */
+  const textPdf = (content: string, font = helv, more: (string | { dict: string; stream?: string })[] = []) =>
+    pdf([
+      catalog(),
+      pages,
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+      stream(content),
+      font,
+      ...more,
+    ]);
+  const hazards = (content: string, font?: string, more?: (string | { dict: string; stream?: string })[]) =>
+    scanTextHazards(textPdf(content, font, more)).join("\n");
+
+  test("plain black text is clean", () => {
+    expect(scanTextHazards(textPdf("BT /F1 12 Tf 10 40 Td (Hello 120) Tj ET"))).toEqual([]);
+    expect(scanTextHazards(textPdf("q 0 g BT /F1 12 Tf 10 40 Td (a) Tj ET Q 0.06 0.43 0.33 rg BT /F1 12 Tf (b) Tj ET"))).toEqual([]);
+  });
+
+  test.each([
+    ["gray 1", "1 g"],
+    ["rgb 1 1 1", "1 1 1 rg"],
+    ["rgb 0.995", "0.995 0.995 0.995 rg"],
+    ["cmyk 0 0 0 0", "0 0 0 0 k"],
+  ])("text painted white (%s) is refused", (_, setColour) => {
+    expect(hazards(`BT /F1 12 Tf 10 40 Td (x) Tj ET q ${setColour} BT /F1 12 Tf (x) Tj ET Q`)).toContain("text painted white");
+  });
+
+  test("white inside q ... Q does not leak to the text after Q", () => {
+    expect(scanTextHazards(textPdf("q 1 g Q BT /F1 12 Tf (x) Tj ET"))).toEqual([]);
+  });
+
+  test.each([1, 3, 7])("text render mode %i is refused", (mode) => {
+    expect(hazards(`BT /F1 12 Tf ${mode} Tr (x) Tj ET`)).toContain(`render mode ${mode}`);
+  });
+
+  test("text smaller than 4pt is refused, including when a matrix scales it down", () => {
+    expect(hazards("BT /F1 3 Tf (x) Tj ET")).toContain("smaller than 4pt");
+    expect(hazards("BT /F1 12 Tf 0.1 0 0 0.1 5 5 Tm (x) Tj ET")).toContain("smaller than 4pt");
+    expect(hazards("q 0.1 0 0 0.1 0 0 cm BT /F1 12 Tf (x) Tj ET Q")).toContain("smaller than 4pt");
+    expect(scanTextHazards(textPdf("BT /F1 5 Tf (x) Tj ET"))).toEqual([]);
+  });
+
+  test.each(["/GS0 gs", "/Cs1 cs", "/P1 sh", "0.5 sc", "0.5 /P scn"])("a fill operator it does not model (%s) fails closed", (op) => {
+    expect(hazards(`${op} BT /F1 12 Tf (x) Tj ET`)).toContain("not modelled");
+  });
+
+  test("/ActualText in the content (an Opus extractor blind spot) is refused", () => {
+    expect(hazards("BT /F1 24 Tf 10 40 Td /Span << /ActualText (abc) >> BDC (120) Tj EMC ET")).toContain("ActualText");
+  });
+
+  test("/ActualText written with a hex-escaped name is refused too", () => {
+    expect(hazards("BT /F1 24 Tf /Span << /Actual#54ext (abc) >> BDC (120) Tj EMC ET")).toContain("ActualText");
+  });
+
+  test("/ActualText in an object (a structure element) is refused", () => {
+    expect(scanTextHazards(textPdf("BT /F1 12 Tf (x) Tj ET", helv, ["<< /Type /StructElem /ActualText (abc) >>"])).join("\n")).toContain("ActualText");
+  });
+
+  test("a Type3 font (glyph 'one' at code a) is refused", () => {
+    const type3 = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /one 6 0 R >> /Encoding << /Type /Encoding /Differences [97 /one] >> /FirstChar 97 /LastChar 97 /Widths [600] >>";
+    expect(hazards("BT /F1 24 Tf (aaa) Tj ET", type3, [stream("600 0 0 0 600 1000 d1 250 0 100 1000 re f")])).toContain("Type3");
+  });
+
+  const cmap = (pairs: string) =>
+    `/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange ${pairs} endcmap CMapName currentdict /CMap defineresource pop end end`;
+  const withMap = (pairs: string, extra = "") =>
+    hazards("BT /F1 24 Tf (120) Tj ET", `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R ${extra} >>`, [stream(cmap(pairs))]);
+
+  test("a ToUnicode map that turns 1, 2, 0 into a, b, c is refused", () => {
+    expect(withMap("3 beginbfchar <31> <0061> <32> <0062> <30> <0063> endbfchar")).toContain("ToUnicode maps code");
+  });
+
+  test("a ToUnicode map that sends a letter's code to a digit is refused", () => {
+    expect(withMap("1 beginbfchar <78> <0031> endbfchar")).toContain("ToUnicode maps code 78");
+  });
+
+  test("an honest map (digits to themselves, ligature, letters) is clean", () => {
+    expect(withMap("3 beginbfchar <30> <0030> <31> <0031> <0C> <00660069> endbfchar 1 beginbfrange <61> <63> <0061> endbfrange")).toBe("");
+  });
+
+  test("an icon font whose map uses digit codes outside its FirstChar..LastChar is clean", () => {
+    expect(withMap("1 beginbfchar <30> <22D4> endbfchar", "/FirstChar 82 /LastChar 198")).toBe("");
+  });
+
+  test("an unreadable ToUnicode map fails closed", () => {
+    const found = hazards("BT /F1 12 Tf (x) Tj ET", "<< /Type /Font /Subtype /Type1 /ToUnicode 6 0 R >>", [stream("zz", " /Filter /ASCIIHexDecode")]);
+    expect(found).toContain("unreadable ToUnicode map");
+  });
+});
+
+describe("the built-in extractor fails closed on a filter it cannot decode (Opus finding 5, as reported)", () => {
+  test("ASCIIHex-filtered page content is an error, not an empty page", () => {
+    const hex = `${Buffer.from("BT /F1 24 Tf 10 40 Td (120) Tj ET").toString("hex")}>`;
+    const bytes = pdf([
+      catalog(), pages,
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+      { dict: `<< /Length ${hex.length} /Filter /ASCIIHexDecode >>`, stream: hex },
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]);
+    expect(extractPdfText(bytes).errors.join("\n")).toContain("unsupported filter /ASCIIHexDecode");
+  });
+});

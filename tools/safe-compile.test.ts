@@ -14,7 +14,8 @@ const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "sc-test-")));
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 const fwd = (p: string) => p.replaceAll("\\", "/");
 /** safeCompile without the career-document gates, for tests of the other gates. */
-const sc = (file: string, o: SafeCompileOptions = {}) => safeCompile(file, { contentCheck: false, ...o });
+// Its fixtures are minimal documents, not résumés, so the preamble lock is off here; the lock has its own tests below.
+const sc = (file: string, o: SafeCompileOptions = {}) => safeCompile(file, { contentCheck: false, lockPreamble: false, ...o });
 const example = (name: string) => readFileSync(join(repo, "examples", name), "utf8");
 const exampleMcd = join(repo, "examples", "career-document.example.md");
 
@@ -705,4 +706,152 @@ compile("compile in isolation", () => {
       expect(args).toContain("-disable-pipes");
     });
   });
+});
+
+// ---------------------------------------------------------------------------
+// Round 4: Opus's inputs from the re-review of round 3. Each of these passed the round-3
+// gate (ok: true) with the guard on or off, as noted.
+// ---------------------------------------------------------------------------
+describe("round 4: the source is checked before an old PDF is removed", () => {
+  test("a mistyped path (the .tex does not exist) leaves the good PDF in place (finding 4)", () => {
+    const dir = join(tempRoot, "typo");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Resume-Good.pdf"), "good pdf");
+    const result = sc(join(dir, "Resume-Goood.tex"));
+    expect(result.stage).toBe("input");
+    // The typo names a different file; the real one is only touched when its own source is missing.
+    expect(readFileSync(join(dir, "Resume-Good.pdf"), "utf8")).toBe("good pdf");
+    const same = sc(join(dir, "Resume-Good.tex"));
+    expect(same.stage).toBe("input");
+    expect(readFileSync(join(dir, "Resume-Good.pdf"), "utf8")).toBe("good pdf");
+  });
+
+  test("a source that exists but is refused still removes the stale PDF", () => {
+    const dir = join(tempRoot, "typo2");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "r.tex"), "x".repeat(1_000_001));
+    writeFileSync(join(dir, "r.pdf"), "old");
+    expect(sc(join(dir, "r.tex")).stage).toBe("input");
+    expect(existsSync(join(dir, "r.pdf"))).toBe(false);
+  });
+});
+
+compile("round 4: what the PDF shows is what was checked", () => {
+  const work = join(tempRoot, "round4");
+  const resume = example("resume.example.tex").replace(/\r\n/g, "\n");
+  const mcdOpts = (extra: SafeCompileOptions = {}): SafeCompileOptions => ({ mcdPath: exampleMcd, ...extra });
+  let n = 0;
+  const build = (tex: string, opts: SafeCompileOptions = {}) => {
+    const out = join(work, `o${++n}`);
+    mkdirSync(out, { recursive: true });
+    const file = join(out, `r${n}.tex`);
+    writeFileSync(file, tex);
+    const result = safeCompile(file, mcdOpts(opts));
+    return { result, out, base: `r${n}`, text: result.messages.join("\n") };
+  };
+  const inBullet = (s: string) => {
+    expect(resume).toContain("Led a 32-bed");
+    return resume.replace("Led a 32-bed", s);
+  };
+  const inPreamble = (s: string) => resume.replace("\\begin{document}", `${s}\n\\begin{document}`);
+  const noPdf = ({ out, base }: { out: string; base: string }) => expect(readdirSync(out)).toEqual([`${base}.tex`]);
+
+  test("the example resume and both templates still build clean, in the same gate", () => {
+    const ok = build(resume);
+    expect(ok.result.messages).toEqual([]);
+    expect(ok.result.ok).toBe(true);
+    for (const t of ["resume-template.tex", "cover-letter-template.tex"]) {
+      const b = build(readFileSync(join(repo, "templates", t), "utf8"), { contentCheck: false });
+      expect([t, b.result.messages, b.result.ok]).toEqual([t, [], true]);
+    }
+  }, SLOW);
+
+  // Finding 1. The white x makes the page read "120 nurses ... 45%" and the extractor "x120", "x45".
+  const whiteX = "Led a team of \\textcolor{white}x120 nurses and cut costs by \\textcolor{white}x45\\% in a 32-bed";
+  const whiteComma = "Led a team of 1\\textcolor{white}{,}20 nurses in a 32-bed";
+
+  test.each([["a glued white letter", whiteX], ["a white comma", whiteComma]])("finding 1, guard on: %s is refused by the guard", (_, bullet) => {
+    const b = build(inBullet(bullet));
+    expect(b.result.ok).toBe(false);
+    expect(b.result.stage).toBe("guard");
+    expect(b.text).toContain("\\textcolor{white}");
+    noPdf(b);
+  }, SLOW);
+
+  test.each([
+    ["a glued white letter", whiteX],
+    ["a white comma", whiteComma],
+  ])("finding 1, guard off: %s is refused from the PDF alone (white text), with either extractor", (_, bullet) => {
+    for (const builtinText of [false, true]) {
+      const b = build(inBullet(bullet), { guard: false, builtinText });
+      expect([bullet, builtinText, b.result.ok, b.result.stage]).toEqual([bullet, builtinText, false, "pdf"]);
+      expect(b.text).toContain("text painted white");
+      noPdf(b);
+    }
+  }, SLOW);
+
+  test("finding 1: the template's own accent colours still build", () => {
+    const b = build(inBullet("Led a {\\color{accentText}32-bed} \\textcolor{accentLine}{x} 32-bed"), { contentCheck: false });
+    // "x" is a skill-less filler word here; only the colours matter, so the content check is off.
+    expect(b.result.messages).toEqual([]);
+    expect(b.result.ok).toBe(true);
+  }, SLOW);
+
+  // Finding 2. Round 3 let the stream keyword hide a JavaScript OpenAction (pdf.js ran it).
+  const payload = "\\hypersetup{pdfstartview={},pdfpagemode={UseNone stream /OpenAction <</S/JavaScript/JS(app.alert(1))>> endstream /PageLayout /SinglePage}}";
+
+  test("finding 2, guard on: the preamble is not the template's, and \\hypersetup is blocked in the body", () => {
+    const pre = build(inPreamble(payload));
+    expect([pre.result.ok, pre.result.stage]).toEqual([false, "guard"]);
+    expect(pre.text).toContain("preamble is not the template's");
+    expect(pre.text).toContain("\\hypersetup");
+    noPdf(pre);
+    const body = build(resume.replace("\\begin{document}", `\\begin{document}\n${payload}`));
+    expect([body.result.ok, body.result.stage]).toEqual([false, "guard"]);
+    expect(body.text).toContain("\\hypersetup");
+  }, SLOW);
+
+  test.each([false, true])("finding 2, guard off: the PDF has a `stream` keyword inside the catalog and is refused (built-in extractor: %p)", (builtinText) => {
+    const b = build(inPreamble(payload), { guard: false, lockPreamble: false, builtinText });
+    expect([b.result.ok, b.result.stage]).toEqual([false, "pdf"]);
+    expect(b.text).toContain("stream keyword is not directly after the object's one dictionary");
+    noPdf(b);
+  }, SLOW);
+
+  // Finding 3. \newcommand in the preamble hides a certification from the validator.
+  const cert = "\\newcommand{\\Cert}{Certified Information Systems Security Professional (CISSP) - ISC2}";
+
+  test("finding 3: a preamble macro that carries a claim is refused (the template's preamble is the only one allowed)", () => {
+    const b = build(inPreamble(cert).replace("Led a 32-bed", "\\Cert{} Led a 32-bed"));
+    expect([b.result.ok, b.result.stage]).toEqual([false, "guard"]);
+    expect(b.text).toContain("preamble is not the template's");
+    noPdf(b);
+  }, SLOW);
+
+  test.each([
+    ["\\newcommand", cert],
+    ["\\def", "\\def\\Cert{CISSP}"],
+    ["\\renewcommand", "\\renewcommand{\\headingBf}[2]{#2}"],
+    ["\\let", "\\let\\Cert\\relax"],
+  ])("finding 3: %s in the body is refused", (token, line) => {
+    const b = build(resume.replace("\\begin{document}", `\\begin{document}\n${line}`));
+    expect([b.result.ok, b.result.stage]).toEqual([false, "guard"]);
+    expect(b.text).toContain(token);
+  }, SLOW);
+
+  test("finding 3 control: a macro with a claim and no digit passes the validators, so the preamble lock is what stops it", () => {
+    // Opus's exact macro ends in "ISC2", which the new PDF-text number check also catches (a glued token the
+    // career document does not contain). Without a digit nothing else sees the claim; only the lock does.
+    const quiet = "\\newcommand{\\Cert}{Certified Information Systems Security Professional (CISSP)}";
+    const tex = inPreamble(quiet).replace("Led a 32-bed", "\\Cert{} Led a 32-bed");
+    expect(build(tex, { guard: false, lockPreamble: false }).result.ok).toBe(true);
+    const locked = build(tex);
+    expect([locked.result.ok, locked.result.stage]).toEqual([false, "guard"]);
+    const exact = build(inPreamble(cert).replace("Led a 32-bed", "\\Cert{} Led a 32-bed"), { guard: false, lockPreamble: false });
+    expect([exact.result.ok, exact.result.stage]).toEqual([false, "pdf-text"]);
+    expect(exact.text).toContain("ISC2");
+  }, SLOW);
+
+  // Finding 5: what the extractor cannot see. These are hand-built PDFs in pdf-inspect.test.ts; here only that
+  // the clean builds above carry none of them (no /ActualText, no Type3, honest ToUnicode maps).
 });
