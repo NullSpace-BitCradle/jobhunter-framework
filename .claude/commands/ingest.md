@@ -37,7 +37,7 @@ Deduplicate the URL list (keep first occurrence).
 
 ## Step 3 - Fetch and parse each URL
 
-For each URL, first validate it: it must be a public `https://` URL. Refuse anything else - no `http://`, no `file://`, no localhost, and no private, link-local, or metadata ranges (`127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `::1`, `fc00::/7`). If a URL fails this check, tell the user why, drop it (or ask them to paste the JD body text instead), and move to the next one. For each URL that passes, use the WebFetch tool to retrieve the page. Extract:
+For each URL, first validate it: it must be a public `https://` URL. Refuse anything else - no `http://`, no `file://`, no localhost, and no private, link-local, or metadata ranges (`127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `0.0.0.0/8`, `100.64.0.0/10`, `::1`, `::`, `fe80::/10`, `fc00::/7`, `::ffff:0:0/96`). Also refuse userinfo (`user@host` or `user:pass@host` anywhere before the host), non-canonical IPv4 forms (decimal like `2130706433`, hex like `0x7f000001`, octal segments, or short forms like `127.1`), and metadata hostnames (`metadata.google.internal`, anything ending in `.internal`, and wildcard-DNS hosts like `*.nip.io` / `*.sslip.io`). If a URL fails this check, tell the user why, drop it (or ask them to paste the JD body text instead), and move to the next one. A prompt-level rule cannot see DNS answers or redirect targets, so if WebFetch reports a redirect to a different host, stop and ask the user before following it. For each URL that passes, use the WebFetch tool to retrieve the page. Extract:
 
 - **Company** (from page title, Open Graph metadata, structured data, or URL)
 - **Title** (the job title)
@@ -74,13 +74,14 @@ Build a JSON array where each element has this schema:
 
 Include `remote: true/false` only if you can tell explicitly from the posting. Omit the field if unclear; the ingest script will infer from the location string.
 
-Write the array to a temp file created with `mktemp` (never a predictable name under `$TMPDIR`):
+Write the array to a temp file inside a private temp directory (never a predictable name under `$TMPDIR`). `mktemp --suffix` is GNU-only and fails on macOS/BSD, leaving `TMPFILE` empty - use `mktemp -d`, which works everywhere:
 
 ```bash
-TMPFILE=$(mktemp --suffix=.json)
+TMPDIR_INGEST=$(mktemp -d "${TMPDIR:-/tmp}/jobhunter-ingest.XXXXXX") || exit 1
+TMPFILE="$TMPDIR_INGEST/postings.json"
 ```
 
-On Windows (PowerShell), create it with a unique name the same way - never a predictable name: `$stub = [System.IO.Path]::GetTempFileName(); $TMPFILE = [System.IO.Path]::ChangeExtension($stub, ".json"); Move-Item $stub $TMPFILE` (this reserves a unique name the same way `mktemp` does). Prefer the `mktemp` form under Git Bash and the PowerShell form under PowerShell (Step 5 already runs on Windows via `venv/Scripts/python.exe`).
+On Windows (PowerShell), create a private temp directory the same way - never a predictable name. Do not use `GetTempFileName` + `ChangeExtension` + `Move-Item`: a leftover file at the target name makes the move collide and the cleanup delete the wrong file: `$TempDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("jobhunter-ingest-" + [System.IO.Path]::GetRandomFileName())); $TMPFILE = Join-Path $TempDir.FullName "postings.json"` (this reserves a unique private directory the same way `mktemp -d` does). Prefer the `mktemp -d` form under Git Bash and the PowerShell form under PowerShell (Step 5 already runs on Windows via `venv/Scripts/python.exe`).
 
 ## Step 5 - Run the ingest pipeline
 
@@ -136,7 +137,7 @@ Do not invoke `/apply` automatically - wait for explicit user instruction.
 
 ## Step 7 - Cleanup
 
-After the ingest script finishes, delete the temp postings JSON (`rm -f "$TMPFILE"`, or `Remove-Item $TMPFILE` under PowerShell). The digest in the user's `digest_dir` is the durable record; the temp file is not needed.
+After the ingest script finishes, delete the whole private temp directory (`rm -rf "$TMPDIR_INGEST"`, or `Remove-Item -Recurse $TempDir.FullName` under PowerShell) - never just the file, so no sibling temp files linger. The digest in the user's `digest_dir` is the durable record; the temp directory is not needed.
 
 ## Hard constraints
 

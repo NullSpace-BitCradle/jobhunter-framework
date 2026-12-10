@@ -23,7 +23,7 @@ Parse `$ARGUMENTS` for optional flags, all forwarded to the Python backend:
 - `--min-score N` - only include highest-ever score >= N
 - `--max-score N` - only include highest-ever score <= N (useful for the lower-scored gap-fill case)
 
-Pass through any recognized flags verbatim. Ignore unrecognized flags with a one-line warning. Never interpolate raw `$ARGUMENTS` into the shell command - forward only the recognized flags above, each quoted.
+Pass through any recognized flags whose values match `^[0-9]+$` (drop a non-numeric value with a one-line warning naming what was dropped). Ignore unrecognized flags with a one-line warning. Never interpolate raw `$ARGUMENTS` into the shell command - forward only the recognized flags above, each quoted. `$ARGUMENTS` must never be pasted into the command string: rebuild the argument list from the allowlisted flags only, so shell globbing and word-splitting can never fire (an unquoted expansion turned a hypothetical `--days *` into a list of filenames in the review).
 
 ## Step 1 - Load config
 
@@ -39,7 +39,18 @@ If `config.yaml` is missing, fall back to `discovery/output/` and `applications.
 Execute from the discovery venv:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" main.py --backfill $FORWARDED_ARGS; }
+cd "$(git rev-parse --show-toplevel)/discovery" && {
+  PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe
+  args=(--backfill)
+  # For each recognized flag the user actually passed, check its value
+  # matches ^[0-9]+$ and append both words, e.g.:
+  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--days "$N")
+  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--limit "$N")
+  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--min-score "$N")
+  #   [[ "$N" =~ ^[0-9]+$ ]] && args+=(--max-score "$N")
+  # (never paste $ARGUMENTS here)
+  "$PY" main.py "${args[@]}"
+}
 ```
 
 The script writes a timestamped `backfill-YYYY-MM-DD-HHMMSS.md` to `<discovery.digest_dir>` and prints a summary line like:
