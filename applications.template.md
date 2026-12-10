@@ -5,8 +5,10 @@ stacks the row under `## Queued`. `/submitted` flips `queued -> applied` and mov
 the row to `## In Process` after the user submits via the company portal.
 `/triage` updates status from inbox mail and moves rows across sections as state
 changes. `/decline` removes a Queued row the user decided not to pursue and
-deletes its generated materials. Hand edits are welcome - the format is plain
-markdown so any editor works.
+deletes its generated materials. Those commands write through the tracker CLI
+(`discovery/tracker.py`), which owns the statuses, sections and columns below.
+Hand edits are welcome - the format is plain markdown so any editor works.
+Write a literal `|` inside a cell as `\|` so the columns after it don't shift.
 
 ## Status legend
 

@@ -17,66 +17,61 @@ The command:
 1. Moves the row from `## Queued` to `## Declined`
 2. Sets Status to `withdrew`
 3. Deletes the resume + cover letter files (`.tex`, `.pdf`, and the `.txt` export). Keeps the JD file.
-4. Updates the row's Notes with the decline reason.
+4. Appends the decline reason to the row's Notes.
 
 User input: `$ARGUMENTS`
 
-## Step 1 - Load config
+All tracker reads and writes, and every file delete, go through the tracker CLI, which reads `config.yaml` itself. Never edit the tracker file or delete files by hand in this command. Run it from the repository root as:
 
-Read `config.yaml` at the framework repo root. Expand `~`. Need `applications_file` and `output_dir`.
+```bash
+cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" tracker.py <subcommand> <args>; }
+```
 
-## Step 2 - Parse arguments
+In the steps below, `tracker.py <args>` is shorthand for that full command. Wrap every argument that comes from the user in single quotes, writing any `'` inside it as `'\''`.
+
+## Step 1 - Parse arguments
 
 `$ARGUMENTS` format: `<company> [role hint] [reason]`.
 
 Simple heuristic: if `$ARGUMENTS` contains the word `because`, everything after it is the reason. Otherwise, treat the first token as company, optional next token(s) as role hint, and any trailing quoted string or clause as reason. If no reason is supplied, prompt the user briefly: "Reason for declining? (e.g., 'posting closed', 'part-time', 'comp below floor', 'changed mind')". Accept whatever they give.
 
-## Step 3 - Find the row
+## Step 2 - Find the row
 
-Read the tracker. Match against rows in the `## Queued` section:
-
-- Exact company name match -> use it.
-- Substring match on company or role -> if exactly one, use it.
-- Multiple matches -> list them (company + role + date) and ask the user to disambiguate.
-- Zero matches in `## Queued` -> check other sections:
-  - If the matching row is in `## In Process`: stop and tell the user. A submitted application cannot be declined via this command - they should either wait for the outcome or manually edit.
-  - If the matching row is already in `## Declined` or `## Rejected`: stop and tell the user the row is already terminal.
-  - If no match anywhere: say so plainly and stop.
-
-## Step 4 - Delete generated materials
-
-Parse the Files column of the chosen row. The format is markdown links like:
-
-```
-[resume](~/JobHunt/output/Resume-Sample_Candidate-Foo-Bar.pdf) / [cover](~/JobHunt/output/CoverLetter-Sample_Candidate-Foo-Bar.pdf) / [jd](~/JobHunt/jobs/Job_Description-Foo-Bar.md)
+```bash
+tracker.py find '<company>' --json
 ```
 
-Extract the resume and cover letter paths (the `[resume](...)` and `[cover](...)` links). For each:
+Narrow by the role hint if one was given.
 
-1. Resolve `~/` to the user's home.
-2. Delete the `.pdf` file if it exists.
-3. Delete the matching `.tex` and `.txt` files (same basename) if they exist.
-4. If the file does not exist, log it and continue - do not error.
+- Exactly one row in `Queued` -> use its `id`.
+- Several rows in `Queued` -> list them (company + role + date) and ask the user to pick one.
+- None in `Queued`:
+  - A matching row in `In Process`: stop and tell the user. A submitted application cannot be declined via this command - they should wait for the outcome or edit by hand.
+  - A matching row in `Declined` or `Rejected`: stop and tell the user the row is already terminal.
+  - No match anywhere: say so plainly and stop.
 
-**Do NOT delete the JD file** (the `[jd](...)` link). The JD is the record of what the posting said and stays under `jobs/`.
+## Step 3 - Preview, then transition
 
-If the Files column is blank or the row is `declined_anti_target` style (no files generated), skip this step entirely.
+Preview first, so the user sees exactly which files will be deleted:
 
-## Step 5 - Move the row
+```bash
+tracker.py transition <id> withdrew --expect-status queued --dry-run
+```
 
-1. Update the row:
-   - Status: `queued` -> `withdrew`
-   - Last Update: today (YYYY-MM-DD)
-   - Files: clear the resume and cover letter links. Keep the `[jd](...)` link if present. Result is either `[jd](path)` alone or blank.
-   - Notes: prepend `Declined <YYYY-MM-DD> via /decline: <reason>. ` to any existing Notes content. Keep the rest.
+Show the `would-delete` and any `refused` lines. Then run it for real:
 
-2. Remove the row from `## Queued`.
+```bash
+tracker.py transition <id> withdrew --expect-status queued --note 'Declined <YYYY-MM-DD> via /decline: <reason>.'
+```
 
-3. Append the row to `## Declined`, newest first (same ordering as existing rows in that section).
+The CLI, in one step:
+- sets Status `withdrew` and Last Update to today, and appends the note to Notes;
+- moves the row from `## Queued` to the top of `## Declined`;
+- deletes the files behind the row's `[resume]` and `[cover]` links, plus their `.pdf`/`.tex`/`.txt` companions, and drops those two links from Files. The `[jd]` link and the JD file stay.
 
-Preserve all other rows untouched. Never modify rows in `## In Process`, `## Rejected`, or elsewhere in `## Declined`.
+**Delete containment.** The CLI deletes a file only when its resolved path is inside the configured `output_dir` and its extension is `.pdf`, `.tex` or `.txt`. Anything else (a link pointing outside `output_dir`, a `.md` file, a symlink) is listed as `refused`, logged, and left on disk. Never delete a refused file by hand; report it and let the user decide.
 
-## Step 6 - Report
+## Step 4 - Report
 
 One-line summary:
 
@@ -84,15 +79,17 @@ One-line summary:
 <Company> - <Role>: queued -> withdrew (Declined). Deleted: <N file(s)>. Reason: <reason>.
 ```
 
-If files were missing or the row had no generated materials:
+If there were no files to delete:
 
 ```
 <Company> - <Role>: queued -> withdrew (Declined). No files to delete. Reason: <reason>.
 ```
 
+If the CLI listed `refused` or `error` lines, add one line naming those files and why.
+
 ## Hard constraints
 
-- **Queued rows only.** Never touch rows already in `## In Process`, `## Rejected`, or `## Declined`. A submitted application is not in scope for `/decline` - the user should hand-edit if they really want to withdraw a submitted one.
-- **Never delete the JD file.** Only the resume and cover letter files are deleted. JD stays.
-- **Never delete files listed in other rows.** If the same file name somehow appears in multiple rows (shouldn't happen under the canonical naming), only delete files bound to the declined row.
-- **Preserve tracker history.** The row moves and gets an updated Note; it is not deleted from the tracker.
+- **Queued rows only.** `--expect-status queued` makes the CLI refuse anything else.
+- **Never delete the JD file.** Only the resume and cover letter files are deleted, and only inside `output_dir`.
+- **Never delete files by hand.** Every delete goes through the CLI's containment check.
+- **Preserve tracker history.** The row moves and gets a note; it is not deleted from the tracker.

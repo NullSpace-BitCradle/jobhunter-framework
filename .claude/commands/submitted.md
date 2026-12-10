@@ -5,70 +5,57 @@ argument-hint: <company> [role hint]
 
 # /submitted - Mark a queued application as actually submitted
 
-`/apply` generates the resume + cover letter and stacks the row under `## Queued`. This command flips its status to `applied`, moves the row from `## Queued` to `## In Process`, and relocates the resume and cover letter PDFs (with their `.tex` and `.txt`) into the `applied/` subdirectory. Use it when no ack email is expected (some portals don't send one) or when the ack will take days and the user wants the tracker accurate now.
+`/apply` generates the resume + cover letter and stacks the row under `## Queued`. This command flips its status to `applied`, moves the row from `## Queued` to `## In Process`, and relocates the resume and cover letter (`.pdf`, `.tex`, `.txt`) into `<output_dir>/applied/`. Use it when no ack email is expected (some portals don't send one) or when the ack will take days and the user wants the tracker accurate now.
 
 User input: `$ARGUMENTS`
 
-## Step 1 - Load config
+All tracker reads and writes go through the tracker CLI, which reads `config.yaml` itself. Never edit the tracker file or move files by hand in this command. Run it from the repository root as:
 
-Read `config.yaml` at the framework repo root. Expand `~`. Need `applications_file` and `output_dir`.
-
-## Step 2 - Find the row
-
-Read the tracker file. Match `$ARGUMENTS` against rows in the `## Queued` section:
-
-- Exact company name match -> use it.
-- Substring match on company or role -> if exactly one, use it.
-- Multiple matches -> list them and ask the user to disambiguate (company + role + date).
-- Zero matches in `## Queued` -> check other sections. If a row for the same company exists in `## In Process`, `## Rejected`, or `## Declined`, show its current status and ask whether the user wants to update notes instead or if this is a different role. If no match anywhere, say so plainly and stop.
-
-## Step 3 - Update the row
-
-For the chosen row:
-- Status: `queued` -> `applied`
-- Last Update: today (YYYY-MM-DD)
-- Leave Date Applied, Company, Role, Score, URL, Notes untouched. Files column is updated in Step 3.5.
-
-## Step 3.5 - Move generated files to `applied/`
-
-Parse the Files column of the chosen row. The format is markdown links like:
-
-```
-[resume](~/JobHunt/output/Resume-Sample_Candidate-Foo.pdf) / [cover](~/JobHunt/output/CoverLetter-Sample_Candidate-Foo.pdf) / [jd](~/JobHunt/jobs/Job_Description-Foo-Bar.md)
+```bash
+cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" tracker.py <subcommand> <args>; }
 ```
 
-Extract the linked `[resume]` and `[cover]` PDF paths. **Leave the `[jd]` link alone** - the JD file stays under `jobs/` regardless of application state.
+In the steps below, `tracker.py <args>` is shorthand for that full command. Wrap every argument that comes from the user, a JD or mail in single quotes, writing any `'` inside it as `'\''`.
 
-For the `[resume]` and `[cover]` PDFs:
+## Step 1 - Find the row
 
-1. Resolve `~/` to the user's home and normalize.
-2. Compute the destination as `<output_dir>/applied/<filename>`. Create `<output_dir>/applied/` if it does not exist.
-3. Move the `.pdf`. Also move the matching `.tex` and `.txt` if they exist at the same basename (the LaTeX source and the plain-text export travel with the compiled PDF).
-4. If the source file is already under `applied/`, or the source does not exist (previously moved or manual cleanup), log it and continue - do not error.
-5. Never move across filesystems blindly; `mv` within the same volume is fine. If the destination already exists, leave the source alone and flag it in the report.
+```bash
+tracker.py find '<company>' --json
+```
 
-After moving, rewrite the Files column so the resume and cover links point to the new `applied/` path. Preserve the existing link labels and the ` / ` separator. The `[jd]` link stays untouched.
+The result lists each matching row with its `id`, `section`, `status`, `date`, `company` and `role`. An exact company match is returned on its own; otherwise it is a substring match on company or role. If the user gave a role hint, narrow by it.
 
-If the Files column is empty or has only the `[jd]` link (no resume/cover generated), skip this step entirely - nothing to move.
+- Exactly one row in `Queued` -> use its `id`.
+- Several rows in `Queued` -> list them (company + role + date) and ask the user to pick one.
+- None in `Queued` but rows elsewhere -> show their section and status, and ask whether this is a different role. Stop.
+- No rows at all -> say so plainly and stop.
 
-## Step 4 - Move the row to `## In Process`
+## Step 2 - Transition
 
-1. Remove the row from `## Queued`.
-2. Append the row to `## In Process` at the top (newest first) unless the section is clearly oldest-first.
+```bash
+tracker.py transition <id> applied --expect-status queued
+```
 
-Preserve all other rows untouched.
+The CLI, in one step:
+- sets Status `applied` and Last Update to today, leaving the other cells untouched;
+- moves the row from `## Queued` to the top of `## In Process`;
+- moves the resume and cover letter files (and their `.tex`/`.txt` companions) into `<output_dir>/applied/` and rewrites those two links. The `[jd]` link and the JD file are never touched.
 
-## Step 5 - Report
+It refuses (exit 2, nothing changed) if the row is not `queued`. Every file it touches must resolve inside `output_dir` with a `.pdf`, `.tex` or `.txt` extension; anything else is listed as `refused` and left where it is. A destination that already exists is listed as `exists` and the source is left alone.
+
+## Step 3 - Report
+
+Relay the CLI's result in one line:
 
 ```
 <Company> - <Role>: queued -> applied (<date>). Row moved to ## In Process. Files moved to applied/.
 ```
 
-One line. If multiple rows were updated (user ran `/submitted <company>` and it matched two queued roles at the same company), show one line per row.
+If the CLI listed any `refused`, `exists` or `error` file lines, add one line naming those files and say they were left in place. Never move them by hand.
 
 ## Hard constraints
 
-- **Never regress status.** If the row is already `applied`/`ack`/`screen`/etc., stop and tell the user the current status - do not overwrite.
-- **Never modify rows in `## Rejected` or `## Declined`.** Those are terminal.
-- **Never delete the JD file.** Only the resume and cover letter files move; the JD stays under `jobs/`.
+- **Never regress status.** The CLI enforces this; if it refuses, tell the user the current status.
+- **Never modify rows in `## Rejected` or `## Declined`.** Those are terminal; the CLI refuses them.
+- **Never delete or move the JD file.**
 - **One row per invocation unless the user explicitly asks for "all queued at X".**
