@@ -23,7 +23,7 @@ In the steps below, `tracker.py <args>` is shorthand for that full command. Wrap
 tracker.py find '<company>' --json
 ```
 
-The result lists each matching row with its `id`, `section`, `status`, `date`, `company` and `role`. An exact company match is returned on its own; otherwise it is a substring match on company or role. If the user gave a role hint, narrow by it.
+The result lists each matching row with its `id`, `version`, `section`, `status`, `date`, `company` and `role`. An exact company match is returned on its own; otherwise it is a substring match on company or role. If the user gave a role hint, narrow by it.
 
 - Exactly one row in `Queued` -> use its `id`.
 - Several rows in `Queued` -> list them (company + role + date) and ask the user to pick one.
@@ -32,8 +32,10 @@ The result lists each matching row with its `id`, `section`, `status`, `date`, `
 
 ## Step 2 - Transition
 
+Pass the `version` from the Step 1 `find --json` row, so the transition applies only to the row the user picked, as it was when they picked it:
+
 ```bash
-tracker.py transition <id> applied --expect-status queued
+tracker.py transition <id> applied --expect-status queued --expect-version <version>
 ```
 
 The CLI, in one step:
@@ -41,7 +43,9 @@ The CLI, in one step:
 - moves the row from `## Queued` to the top of `## In Process`;
 - moves the resume and cover letter files (and their `.tex`/`.txt` companions) into `<output_dir>/applied/` and rewrites those two links. The `[jd]` link and the JD file are never touched.
 
-It refuses (exit 2, nothing changed) if the row is not `queued`. Every file it touches must resolve inside `output_dir` with a `.pdf`, `.tex` or `.txt` extension; anything else is listed as `refused` and left where it is. A destination that already exists is listed as `exists` and the source is left alone.
+It refuses (exit 2, nothing changed) if the row is not `queued` or changed since Step 1; show the row again and ask before retrying. A lock error means another tracker command is running: wait and retry once. Every file it touches must resolve inside `output_dir` with a `.pdf`, `.tex` or `.txt` extension; anything else is listed as `refused` and left where it is.
+
+Each link's `.pdf`/`.tex`/`.txt` files move as one group. If any of the three names is already taken in `applied/`, the whole group stays where it is, is listed as `exists`, and the link is unchanged; the row never picks up an older file that happens to share the name. If saving the tracker fails, the moved files are put back and nothing changes.
 
 ## Step 3 - Report
 
