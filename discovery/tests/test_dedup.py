@@ -172,12 +172,21 @@ class TestCrossSourceLocationCompatibility:
         ]
         assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
 
-    def test_us_city_board_row_matches_remote_us_ats_row(self):
+    @pytest.mark.parametrize("ats_loc", ["Berlin, DE", "Bengaluru, IN", "Tel Aviv, IL", "Toronto, CA", "Bogota, CO"])
+    def test_country_code_that_is_also_a_us_state_code_does_not_swallow_us_remote(self, ats_loc):
+        jobs = [
+            self._at("greenhouse:wiz:1", "ats", ats_loc),
+            self._at("jobspy:linkedin:2", "board", "Remote, US", remote=True),
+        ]
+        assert len(deduplicate_cross_source(jobs)) == 2
+
+    def test_us_city_board_row_next_to_remote_us_ats_row_is_kept(self):
+        # No guessing from city names: over-keeping is safe, main collapses matched variants.
         jobs = [
             self._at("greenhouse:wiz:1", "ats", "Remote - US"),
             self._at("jobspy:linkedin:2", "board", "Austin, TX"),
         ]
-        assert [j.id for j in deduplicate_cross_source(jobs)] == ["greenhouse:wiz:1"]
+        assert len(deduplicate_cross_source(jobs)) == 2
 
     def test_any_compatible_ats_copy_is_enough(self):
         jobs = [

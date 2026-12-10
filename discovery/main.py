@@ -21,7 +21,8 @@ from pathlib import Path
 
 import yaml
 
-from scrapers.base import Job, RETRY_FLAG
+from scrapers.base import Job
+from scrapers.base import RETRY_FLAG
 from scrapers.greenhouse import GreenhouseScraper
 from scrapers.lever import LeverScraper
 from scrapers.ashby import AshbyScraper
@@ -29,7 +30,8 @@ from scrapers.smartrecruiters import SmartRecruitersScraper
 from scrapers.workable import WorkableScraper
 from scrapers.jobspy import JobspyScraper
 from dedup import deduplicate_cross_source, normalize_company, normalize_title
-from url_utils import normalize_url, is_safe_ats_id
+from url_utils import normalize_url
+from url_utils import is_safe_ats_id
 from fsutil import (
     StateFileError, atomic_write_json, keep_backup, load_json_object, write_new_text,
 )
@@ -135,36 +137,6 @@ BOARD_DESCRIPTIONS_FILENAME = "board-descriptions.json"
 # Real-run digest filenames: `digest-YYYY-MM-DD-HHMMSS.md` (plus `_N` if two runs
 # land in the same second). The legacy `digest-YYYY-MM-DD.md` form still parses.
 # Dry runs write `dryrun-*.md` and are deliberately NOT matched here.
-# One digest format, shared by `write_digest` and `parse_digest_matches`.
-# Matched jobs sit under a `## <company tier>` heading named after whatever tier
-# the job's companies.yaml entry lives in (`tier_1_saas`, `priority_companies`,
-# any user-defined tier) or `board_match`. The only other `##` headings a digest
-# carries are the two below, so a heading is a match section unless it is one
-# of them. (The parser used to accept only names starting with "tier_", which
-# silently dropped every match filed under a configured tier like
-# `priority_companies` from /backfill.)
-SKIPPED_SECTION_HEADING = "Skipped (Anti-Target Lanes)"
-CANDIDATES_SECTION_HEADING = "Candidate companies (not yet in companies.yaml)"
-NON_MATCH_SECTION_HEADINGS = (SKIPPED_SECTION_HEADING, CANDIDATES_SECTION_HEADING)
-
-_CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f\x85  ]+")
-
-
-def is_match_section(heading: str) -> bool:
-    """True when a digest's `## heading` introduces matched jobs."""
-    return bool(heading.strip()) and heading.strip() not in NON_MATCH_SECTION_HEADINGS
-
-
-def one_line(value: object) -> str:
-    """Collapse untrusted text onto a single line for a digest or YAML snippet.
-
-    Newlines (and other control / line-break characters) in a company name,
-    title or slug would otherwise let a scraped record start its own markdown
-    heading or list item, or forge a `## tier` section the backfill parser trusts.
-    """
-    return " ".join(_CONTROL_OR_BREAK_CHARS.sub(" ", str(value if value is not None else "")).split())
-
-
 DIGEST_NAME_RE = re.compile(r"^digest-(\d{4}-\d{2}-\d{2})(?:-\d{6}(?:_\d+)?)?\.md$")
 
 # Matches a tracker row where the first cell is an ISO date (YYYY-MM-DD). Robust
@@ -811,6 +783,36 @@ def description_fetch_pending_retry(job: Job) -> bool:
     )
 
 
+# One digest format, shared by `write_digest` and `parse_digest_matches`.
+# Matched jobs sit under a `## <company tier>` heading named after whatever tier
+# the job's companies.yaml entry lives in (`tier_1_saas`, `priority_companies`,
+# any user-defined tier) or `board_match`. The only other `##` headings a digest
+# carries are the two below, so a heading is a match section unless it is one
+# of them. (The parser used to accept only names starting with "tier_", which
+# silently dropped every match filed under a configured tier like
+# `priority_companies` from /backfill.)
+SKIPPED_SECTION_HEADING = "Skipped (Anti-Target Lanes)"
+CANDIDATES_SECTION_HEADING = "Candidate companies (not yet in companies.yaml)"
+NON_MATCH_SECTION_HEADINGS = (SKIPPED_SECTION_HEADING, CANDIDATES_SECTION_HEADING)
+
+_CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
+def is_match_section(heading: str) -> bool:
+    """True when a digest's `## heading` introduces matched jobs."""
+    return bool(heading.strip()) and heading.strip() not in NON_MATCH_SECTION_HEADINGS
+
+
+def one_line(value: object) -> str:
+    """Collapse untrusted text onto a single line for a digest or YAML snippet.
+
+    Newlines (and other control / line-break characters) in a company name,
+    title or slug would otherwise let a scraped record start its own markdown
+    heading or list item, or forge a `## tier` section the backfill parser trusts.
+    """
+    return " ".join(_CONTROL_OR_BREAK_CHARS.sub(" ", str(value if value is not None else "")).split())
+
+
 def write_digest(
     results: list[tuple[int, Job, bool, str]],
     stats: dict,
@@ -935,7 +937,7 @@ def write_digest(
             if ats and is_safe_ats_id(slug) and is_safe_ats_id(ats):
                 lines.append(f"- **ATS detected:** `{ats}`, slug `{slug}`")
                 lines.append("  ```yaml")
-                lines.append(f"  - name: {json.dumps(display)}")
+                lines.append(f"  - name: {json.dumps(display, ensure_ascii=False)}")
                 lines.append(f"    ats: {ats}")
                 lines.append(f"    slug: {slug}")
                 lines.append("  ```")

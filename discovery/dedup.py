@@ -91,11 +91,6 @@ def _key(job: Job) -> tuple[str, str]:
 # same posting.
 # ---------------------------------------------------------------------------
 
-_US_STATE_CODES = frozenset(
-    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
-    "MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split()
-)
-
 # (pattern, canonical token) pairs applied to the lowercased location text.
 _GEO_SYNONYMS = (
     (re.compile(r"\bunited states(?: of america)?\b|\bu\.s\.a?\.?(?=\W|$)|\busa\b|\bus\b"), " us "),
@@ -116,19 +111,18 @@ _GEO_STOPWORDS = frozenset({
 def _geo_tokens(location: str | None) -> frozenset[str]:
     """Geography words of a location string ("Remote - US" -> {"us"}).
 
-    A US state code ("Austin, TX") also adds the "us" token, so a board row
-    that reports a city still matches an ATS row that says "Remote - US".
     Returns an empty set when the text names no place at all ("Remote").
+    Two-letter codes are NOT expanded to countries: "DE", "IN", "IL" and "CA"
+    are both US state codes and country codes, so guessing would let a
+    "Berlin, DE" ATS row swallow a "Remote, US" board row. When in doubt the
+    postings stay distinct (`main` later collapses matched variants).
     """
-    text = location or ""
-    extra: set[str] = set()
-    if any(code in _US_STATE_CODES for code in re.findall(r"\b[A-Z]{2}\b", text)):
-        extra.add("us")
-    low = text.lower()
+    low = (location or "").lower()
     for pattern, token in _GEO_SYNONYMS:
         low = pattern.sub(token, low)
-    words = {w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1}
-    return frozenset(words | extra)
+    return frozenset(
+        w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1
+    )
 
 
 def _locations_compatible(a: Job, b: Job) -> bool:
