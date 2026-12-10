@@ -100,12 +100,14 @@ class FlakyDetailScraper(Scraper):
         self.jobs = jobs
         self.mode = "timeout"        # "timeout" | "ok" | "miss"
         self.calls = 0
+        self.timeouts = []
 
     def fetch_jobs(self, slug, name, tier, timeout=None):
         return [Job(**{**j.__dict__, "raw": dict(j.raw)}) for j in self.jobs]
 
-    def enrich_job(self, job):
+    def enrich_job(self, job, timeout=None):
         self.calls += 1
+        self.timeouts.append(timeout)
         if self.mode == "timeout":
             job.raw = {**job.raw, RETRY_FLAG: True}
             return False
@@ -122,7 +124,7 @@ def scan(tmp_path, monkeypatch):
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     (cfg_dir / "companies.yaml").write_text(
-        "tier_1_saas:\n  - {name: Acme, ats: greenhouse, slug: acme}\n", encoding="utf-8")
+        "tier_1_saas:\n  - {name: Acme, ats: greenhouse, slug: acme, timeout: 45}\n", encoding="utf-8")
     (cfg_dir / "keywords.yaml").write_text(
         "match_rules:\n  tier_keywords_in_title: [senior]\n  domain_keywords_in_title: [security]\n"
         "  require_remote: false\nscoring: {}\n", encoding="utf-8")
@@ -153,7 +155,8 @@ def scan(tmp_path, monkeypatch):
         return main_mod.main()
 
     env.run = run
-    env.seen = lambda: json.loads(env.state_file.read_text(encoding="utf-8"))["seen_ids"]
+    env.state = lambda: json.loads(env.state_file.read_text(encoding="utf-8"))
+    env.seen = lambda: env.state()["seen_ids"]
     env.digests = lambda: sorted(env.digest_dir.glob("digest-*.md"))
     return env
 
@@ -182,17 +185,69 @@ class TestDeferredEnrichment:
         assert parse_digest_matches(scan.digests()[-1], date(2026, 11, 16)) == []
         assert "greenhouse:acme:sr1" in scan.seen()
 
-    def test_permanent_miss_is_judged_and_marked_seen(self, scan):
+    def test_permanent_miss_fails_closed_and_is_marked_seen(self, scan):
+        # 404 / empty body / no description at all: the clearance filter cannot
+        # run, so the job is NOT surfaced, but it is remembered (no endless retry).
         scraper = FlakyDetailScraper([_job(**PENDING_JOB)])
         scraper.mode = "miss"
         scan.run(scraper)
         text = scan.digests()[0].read_text(encoding="utf-8")
-        assert "Senior Security Engineer" in text
+        assert "Senior Security Engineer" not in text
+        assert "no description available" in text
         assert "greenhouse:acme:sr1" in scan.seen()
+        scan.run(scraper)
+        assert scraper.calls == 1                                     # seen: not fetched again
+
+    def test_company_timeout_reaches_enrich_job(self, scan):
+        scraper = FlakyDetailScraper([_job(**PENDING_JOB)])
+        scan.run(scraper)
+        assert scraper.timeouts == [45]
+
+    def test_persistent_failure_is_capped_then_surfaced_as_unverified(self, scan):
+        scraper = FlakyDetailScraper([_job(**PENDING_JOB)])           # mode "timeout" forever
+        limit = main_mod.DESCRIPTION_RETRY_LIMIT
+        for run in range(1, limit):
+            scan.run(scraper)
+            assert "greenhouse:acme:sr1" not in scan.seen()
+            assert scan.state()["description_retries"]["greenhouse:acme:sr1"]["count"] == run
+            assert "Senior Security Engineer" not in scan.digests()[-1].read_text(encoding="utf-8")
+        scan.run(scraper)                                             # the capped run
+        text = scan.digests()[-1].read_text(encoding="utf-8")
+        assert "Senior Security Engineer" in text
+        assert main_mod.UNVERIFIED_NOTE in text
+        assert "greenhouse:acme:sr1" in scan.seen()
+        assert "greenhouse:acme:sr1" not in scan.state()["description_retries"]
+        calls = scraper.calls
+        scan.run(scraper)
+        assert scraper.calls == calls                                 # seen now: never retried
+
+    def test_retry_count_survives_garbled_state(self, scan):
+        scan.state_file.parent.mkdir(parents=True, exist_ok=True)
+        scan.state_file.write_text(json.dumps({"seen_ids": {}, "description_retries": "junk"}), encoding="utf-8")
+        scraper = FlakyDetailScraper([_job(**PENDING_JOB)])
+        assert scan.run(scraper) == 0
+        assert scan.state()["description_retries"]["greenhouse:acme:sr1"]["count"] == 1
+
+    def test_save_state_prunes_old_and_resolved_retry_entries(self, tmp_path):
+        old = "2000-01-01T00:00:00+00:00"
+        now = datetime.now(timezone.utc).isoformat()
+        state = {"seen_ids": {"done": now}, "description_retries": {
+            "stale": {"count": 1, "at": old}, "done": {"count": 2, "at": now},
+            "live": {"count": 1, "at": now}, "garbled": 5, "nodate": {"count": 1}}}
+        path = tmp_path / "s.json"
+        main_mod.save_state(state, path)
+        assert list(json.loads(path.read_text(encoding="utf-8"))["description_retries"]) == ["live"]
+
+    def test_wiz_and_wiz_inc_variants_collapse_to_one_digest_entry(self, scan):
+        a = _job(id="greenhouse:acme:1", company="Wiz", location="Remote - US")
+        b = _job(id="greenhouse:acme:2", company="Wiz, Inc.", location="Austin, TX (Remote)")
+        scan.run(FlakyDetailScraper([a, b]))
+        text = scan.digests()[0].read_text(encoding="utf-8")
+        assert text.count("Senior Security Engineer") == 1
 
     def test_enrich_exception_also_defers(self, scan):
         class Boom(FlakyDetailScraper):
-            def enrich_job(self, job):
+            def enrich_job(self, job, timeout=None):
                 raise RuntimeError("boom")
         assert scan.run(Boom([_job(**PENDING_JOB)])) == 0
         assert "greenhouse:acme:sr1" not in scan.seen()
@@ -286,3 +341,32 @@ class TestDigestSanitization:
         assert entries[0]["tier"] == "tier_1_saas"
         assert entries[0]["url"] == "https://ok.example/1"
         assert entries[0]["score"] == 5
+
+
+# ---------------------------------------------------------------------------
+# Round 2: digest section parsing and candidate snippet hardening
+# ---------------------------------------------------------------------------
+
+class TestDigestHardeningRound2:
+    @pytest.mark.parametrize("heading", [
+        "Skipped (Anti-Target Lanes)", "skipped (anti-target lanes)", "SKIPPED (ANTI-TARGET LANES)",
+        "Candidate companies (not yet in companies.yaml)", "candidate COMPANIES (not yet in companies.yaml)",
+    ])
+    def test_non_match_headings_are_case_insensitive(self, heading):
+        assert not is_match_section(heading)
+
+    @pytest.mark.parametrize("slug", ["on", "no", "yes", "off", "null", "12345", "acme"])
+    def test_candidate_slug_round_trips_through_yaml_as_a_string(self, tmp_path, slug):
+        cand = {"display_name": "On Corp", "total_matches": 1, "total_score": 5,
+                "discovered_ats": "greenhouse", "discovered_slug": slug}
+        text = write_digest([], {**STATS, "candidate_companies": [cand]}, tmp_path).read_text(encoding="utf-8")
+        snippet = text.split("```yaml")[1].split("```")[0]
+        assert yaml.safe_load(snippet)[0]["slug"] == slug
+
+    def test_tampered_candidate_numbers_and_dates_cannot_forge_sections(self, tmp_path):
+        evil = {"display_name": "Evil", "discovered_ats": "", "discovered_slug": "",
+                "total_matches": "1\n## forged\n### Evil - Role\n- **Score:** 99\n- **Apply:** https://evil.example/1",
+                "total_score": ["x\n## forged2"], "first_seen": 12345, "last_seen": {"a": "\n## f3"}}
+        path = write_digest([], {**STATS, "candidate_companies": [evil]}, tmp_path)
+        assert parse_digest_matches(path, date(2026, 4, 14)) == []
+        assert "\n## forged" not in path.read_text(encoding="utf-8")

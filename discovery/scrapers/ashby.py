@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .base import Scraper, Job, parse_iso, parse_records, text_field
+from .base import Scraper, Job, id_field, parse_iso, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ def _job_id(j: dict, company_slug: str) -> str:
     Posting URLs look like https://jobs.ashbyhq.com/<slug>/<uuid>[/application],
     so the uuid is the stable per-posting identifier either way.
     """
-    explicit = str(j.get("id") or "").strip()
+    explicit = id_field(j.get("id"))
     if explicit:
         return explicit
     for key in ("jobUrl", "applyUrl"):

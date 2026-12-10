@@ -56,6 +56,18 @@ def text_field(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def id_field(value: object) -> str:
+    """A stripped identifier from an untrusted API field, or "".
+
+    Only a str or a real int qualifies. A dict, list, float or bool (an int
+    subclass in Python) would otherwise be stringified into a Job id such as
+    "{'nested': 1}"; those yield "" so the record is skipped.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return str(value).strip()
+
+
 def parse_records(
     items: object,
     parse: Callable[[dict], Optional["Job"]],
@@ -183,8 +195,9 @@ class Scraper:
     ) -> list[Job]:
         raise NotImplementedError
 
-    def enrich_job(self, job: Job) -> bool:
+    def enrich_job(self, job: Job, timeout: int | None = None) -> bool:
         """Fill in `job.description_text` with one extra request, when this ATS's
         list endpoint omits it. Called only for jobs that passed the title and
-        location filters. Returns True if a description was added. Default: no-op."""
+        location filters, with the company's configured `timeout` (None: the
+        scraper default). Returns True if a description was added. Default: no-op."""
         return False

@@ -12,20 +12,31 @@ from typing import Optional
 import requests
 
 from .base import (
-    RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, strip_html, parse_iso, parse_records, text_field,
+    RETRYABLE_STATUS, RETRY_FLAG, Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field,
 )
 from url_utils import is_safe_ats_id
 
 logger = logging.getLogger(__name__)
 
 
+# Every jobAd section that can carry requirements. Clearance and citizenship
+# lines usually sit in `additionalInformation`, so reading only the first two
+# let them bypass the anti-target filters.
+_DESCRIPTION_SECTIONS = ("companyDescription", "jobDescription", "qualifications", "additionalInformation")
+
+# Detail-fetch statuses worth another try on a later run: request timeout,
+# a WAF/rate-limit 403, and the transient 429/5xx set. 404 (posting gone) and
+# other 4xx are permanent.
+_RETRYABLE_DETAIL_STATUS = frozenset({403, 408, *RETRYABLE_STATUS})
+
+
 def _description_from_job_ad(job_ad: dict) -> str:
-    """Plain text of the job description and qualifications sections."""
+    """Plain text of every description-bearing jobAd section."""
     sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
     if not isinstance(sections, dict):
         return ""
     parts = []
-    for key in ("jobDescription", "qualifications"):
+    for key in _DESCRIPTION_SECTIONS:
         section = sections.get(key)
         text = section.get("text") if isinstance(section, dict) else ""
         if text:
@@ -90,8 +101,7 @@ class SmartRecruitersScraper(Scraper):
                 break
 
         def parse(j: dict) -> Optional[Job]:
-            raw_id = j.get("id") or j.get("uuid") or ""
-            job_id = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+            job_id = id_field(j.get("id")) or id_field(j.get("uuid"))
             if not job_id:
                 return None
             if not is_safe_ats_id(job_id):
@@ -118,12 +128,10 @@ class SmartRecruitersScraper(Scraper):
             # the description is normally empty here. Flag the job so main can
             # fetch the detail page, but only if it passes the title/location
             # filters (one extra request per such job, not per posting).
-            raw = j
-            description = ""
-            if isinstance(j.get("jobAd"), dict):
-                description = _description_from_job_ad(j["jobAd"])
-            else:
-                raw = {**j, "description_pending": True}
+            # A missing, empty (`"jobAd": {}`) or section-less jobAd gives no text
+            # either, so the flag follows the description, not the key.
+            description = _description_from_job_ad(j.get("jobAd"))
+            raw = j if description else {**j, "description_pending": True}
 
             remote: Optional[bool] = location_obj.get("remote") if isinstance(location_obj.get("remote"), bool) else None
             if remote is None and "remote" in location.lower():
@@ -150,29 +158,34 @@ class SmartRecruitersScraper(Scraper):
         """Record whether the last detail fetch failed in a way worth retrying."""
         job.raw = {**(job.raw or {}), RETRY_FLAG: retry}
 
-    def enrich_job(self, job: Job) -> bool:
+    def enrich_job(self, job: Job, timeout: int | None = None) -> bool:
         """Fetch the posting detail (`/postings/{id}`) and fill in the description.
+
+        `timeout` is the company's configured timeout (companies.yaml); it
+        falls back to the scraper default.
 
         Returns True when a non-empty description was found. Failures are logged
         and return False (the job just keeps no description). A failure that may
-        succeed next time (timeout/connection error, 408/429/5xx, non-JSON body)
-        also sets `job.raw["description_retry"]`, so the scanner can defer the
-        job instead of judging it, and remembering it, without its description.
-        A permanent miss (404, empty description) leaves the flag clear.
+        succeed next time (timeout/connection error, 403/408/429/5xx, a body that
+        is not a JSON object) also sets `job.raw["description_retry"]`, so the
+        scanner can defer the job instead of judging it, and remembering it,
+        without its description. A permanent miss (404, a posting with no
+        description) leaves the flag clear and the scanner fails closed.
         """
         parts = job.id.split(":", 2)
         if len(parts) != 3 or not is_safe_ats_id(parts[2]):
+            self._mark_retry(job, False)
             return False
         url = f"{self.BASE_URL.format(slug=job.company_slug)}/{parts[2]}"
         try:
-            resp = self._throttled_get(url, timeout=self.timeout)
+            resp = self._throttled_get(url, timeout=timeout if timeout is not None else self.timeout)
         except requests.RequestException as e:
             logger.warning("%s: SmartRecruiters detail request failed: %s", job.company, e)
             self._mark_retry(job, True)
             return False
         if not resp.ok:
             logger.warning("%s: SmartRecruiters detail returned %s for %s", job.company, resp.status_code, parts[2])
-            self._mark_retry(job, resp.status_code == 408 or resp.status_code in RETRYABLE_STATUS)
+            self._mark_retry(job, resp.status_code in _RETRYABLE_DETAIL_STATUS)
             return False
         try:
             detail = resp.json()
@@ -180,7 +193,11 @@ class SmartRecruitersScraper(Scraper):
             logger.warning("%s: SmartRecruiters detail returned non-JSON", job.company)
             self._mark_retry(job, True)
             return False
-        description = _description_from_job_ad(detail.get("jobAd") if isinstance(detail, dict) else None)
+        if not isinstance(detail, dict):
+            logger.warning("%s: SmartRecruiters detail returned an unexpected shape", job.company)
+            self._mark_retry(job, True)
+            return False
+        description = _description_from_job_ad(detail.get("jobAd"))
         if not description:
             self._mark_retry(job, False)
             return False
