@@ -188,7 +188,11 @@ def section_for(status: str) -> str | None:
 
 # GFM accepts one dash per delimiter cell (`| - | - |`); legacy trackers used it.
 _SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
-_ID_MARKER_RE = re.compile(r"\s*<!--\s*id:([0-9a-f]{8}(?:-\d+)?)\s*-->")
+# Only a marker at the very end of the Notes cell (the last cell if a table has
+# no Notes) counts; any id-marker-like text inside a value is stripped on write,
+# so a company, role or note taken from a JD or mail can never set a row's id.
+_ID_MARKER_RE = re.compile(r"\s*<!--\s*id:([0-9a-f]{8}(?:-\d+)?)\s*-->\s*$")
+_ANY_MARKER_RE = re.compile(r"<!--\s*id:.*?-->", re.IGNORECASE | re.DOTALL)
 _SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
 STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
 
@@ -497,11 +501,12 @@ def _parse_lines(lines: list[str]) -> list[TrackerRow]:
             cells = cells[: width - 1] + [" | ".join(cells[width - 1:])]
         values = {name: (cells[idx] if idx < len(cells) else "") for name, idx in header.items()}
         marker = None
-        for name, val in values.items():
-            m = _ID_MARKER_RE.search(val)
-            if m:
-                marker = marker or m.group(1)
-                values[name] = _ID_MARKER_RE.sub("", val).strip()
+        named = [n for n in names if n]
+        id_col = "notes" if "notes" in header else (named[-1] if named else None)
+        m = _ID_MARKER_RE.search(values.get(id_col, "")) if id_col else None
+        if m:
+            marker = m.group(1)
+            values[id_col] = values[id_col][: m.start()].strip()
         rows.append(TrackerRow(line_no=i, section=section, cells=values, raw=line,
                                id=marker or "", header=list(names), persisted=bool(marker)))
         i += 1
@@ -1076,28 +1081,38 @@ def tracker_lock(tracker_path: Path, timeout: float | None = None):
     token = secrets.token_hex(8)
     payload = json.dumps({"pid": os.getpid(), "host": _hostname(), "token": token, "time": time.time()})
     deadline = time.monotonic() + (LOCK_TIMEOUT_DEFAULT if timeout is None else timeout)
+    denied: OSError | None = None
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except (FileExistsError, PermissionError):
-            # PermissionError: Windows, the old lock is mid-delete.
-            if _break_if_stale(lock):
-                continue
-            if time.monotonic() >= deadline:
-                try:
-                    holder = lock.read_text(encoding="utf-8").strip()
-                except OSError:
-                    holder = "unknown"
-                raise TrackerError(
-                    f"tracker is locked by another writer ({holder}); nothing changed. Retry, or "
-                    f"delete {lock} if no tracker command is running") from None
-            time.sleep(0.02 + random.random() * 0.08)
+        except FileExistsError:
+            fd = None
+        except PermissionError as e:
+            # On Windows an old lock that is mid-delete raises this; with no
+            # lock file at all it means the directory is not writable.
+            fd = None
+            denied = None if os.path.lexists(lock) else e
+        if fd is not None:
+            break
+        # The deadline is checked on every pass, so neither a lock that can't
+        # be broken nor an unwritable directory can spin forever.
+        if time.monotonic() >= deadline:
+            if denied is not None:
+                raise TrackerError(f"cannot create the tracker lock {lock}: {denied}; nothing changed") from None
+            try:
+                holder = lock.read_text(encoding="utf-8").strip()
+            except OSError:
+                holder = "unknown"
+            raise TrackerError(
+                f"tracker is locked by another writer ({holder}); nothing changed. Retry, or "
+                f"delete {lock} if no tracker command is running") from None
+        if denied is None and os.path.lexists(lock) and _break_if_stale(lock):
             continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        break
+        time.sleep(0.02 + random.random() * 0.08)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
     try:
         if json.loads(lock.read_text(encoding="utf-8")).get("token") != token:
             raise TrackerError(f"lost the tracker lock {lock} to another writer; nothing changed")
@@ -1146,10 +1161,11 @@ def format_row(values: dict[str, str], header: Iterable[str] | None = None,
     `values` match column names case-insensitively. With `row_id`, the hidden
     id marker ends the Notes cell (or the last cell if there is no Notes)."""
     names = list(header) if header is not None else list(DEFAULT_HEADER)
-    vals = {k.lower(): v for k, v in values.items()}
+    vals = {k.lower(): _ANY_MARKER_RE.sub("", v or "").strip() for k, v in values.items()}
     cells = [escape_cell(vals.get(n, "")) if n else "" for n in names]
     if row_id:
-        idx = names.index("notes") if "notes" in names else len(names) - 1
+        named = [i for i, n in enumerate(names) if n]
+        idx = names.index("notes") if "notes" in names else (named[-1] if named else len(names) - 1)
         marker = f"<!-- id:{row_id} -->"
         cells[idx] = f"{cells[idx]} {marker}" if cells[idx] else marker
     return "| " + " | ".join(cells) + " |"
@@ -1483,7 +1499,9 @@ def transition(
     """
     with tracker_lock(doc.path, lock_timeout):
         doc.check_fresh()
-        recovered = recover_pending(doc, output_dir)
+        # A dry run changes nothing, so it leaves interrupted transactions for
+        # the next real write to recover.
+        recovered = [] if dry_run else recover_pending(doc, output_dir)
         row = doc.get(rid)
         old = row.status
         if expect_status and canonical_status(old) != canonical_status(expect_status):

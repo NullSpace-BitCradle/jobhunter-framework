@@ -9,6 +9,7 @@ Each class maps to one audit finding:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -200,6 +201,27 @@ class TestRowIds:
         assert r["notes"] == "hi"
         assert f"id:{r['id']}" in env["app"].read_text(encoding="utf-8")
 
+    def test_marker_in_cell_text_cannot_set_an_id(self, env, capsys):
+        assert _cli(env, "add", "--company", "Victim", "--role", "SE", "--url", "u1") == 0
+        [victim] = _find(env, capsys)
+        # A company name and a note carrying another row's marker (text from a JD or mail).
+        assert _cli(env, "add", "--company", f"X <!-- id:{victim['id']} -->", "--role", "SE",
+                    "--url", "u2", "--notes", f"hi <!-- id:{victim['id']} -->") == 0
+        rows = {r["url"]: r for r in _find(env, capsys)}
+        assert len({r["id"] for r in rows.values()}) == 2
+        assert rows["u1"]["id"] == victim["id"]
+        assert "<!--" not in rows["u2"]["company"] and "<!--" not in rows["u2"]["notes"]
+        assert _cli(env, "transition", rows["u2"]["id"], "applied", "--keep-files",
+                    "--note", f"<!-- id:{victim['id']} -->") == 0
+        after = {r["url"]: r for r in _find(env, capsys)}
+        assert after["u1"]["id"] == victim["id"] and after["u1"]["status"] == "queued"
+        assert after["u2"]["id"] == rows["u2"]["id"] and after["u2"]["status"] == "applied"
+
+    def test_marker_outside_notes_tail_is_ignored_on_read(self):
+        line = _row(company="Evil <!-- id:deadbeef -->", notes="n")
+        [row] = list(iter_tracker_rows("\n".join([HEADER, SEP, line])))
+        assert row.id != "deadbeef" and not row.persisted
+
     def test_duplicate_persisted_id_is_ambiguous(self, env, capsys):
         assert _cli(env, "add", "--company", "Acme", "--role", "SE", "--url", "u") == 0
         text = env["app"].read_text(encoding="utf-8")
@@ -363,6 +385,32 @@ class TestConcurrency:
         assert _cli(env, "--lock-timeout", "2", "transition", acme.id, "applied", "--keep-files") == 0
         assert not lock.exists()
 
+    def test_unwritable_lock_dir_fails_within_timeout(self, env, monkeypatch):
+        [acme, _] = _two_queued(env)
+        real_open = os.open
+        lock = str(env["app"]) + ".lock"
+
+        def denied(path, *a, **k):
+            if str(path) == lock:
+                raise PermissionError(13, "Access is denied", path)
+            return real_open(path, *a, **k)
+        monkeypatch.setattr(os, "open", denied)
+        start = time.monotonic()
+        assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied") == 2
+        assert time.monotonic() - start < 5
+
+    def test_unbreakable_stale_lock_fails_within_timeout(self, env, monkeypatch):
+        [acme, _] = _two_queued(env)
+        Path(str(env["app"]) + ".lock").write_text(json.dumps(
+            {"pid": 0, "host": tracker._hostname(), "token": "dead", "time": 0}), encoding="utf-8")
+
+        def no_rename(*a, **k):
+            raise PermissionError(13, "Access is denied")
+        monkeypatch.setattr(os, "rename", no_rename)
+        start = time.monotonic()
+        assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied", "--keep-files") == 2
+        assert time.monotonic() - start < 5
+
     def test_lock_is_released_after_error(self, env):
         [acme, _] = _two_queued(env)
         assert _cli(env, "transition", acme.id, "hired") == 2
@@ -434,10 +482,15 @@ class TestStagedFileOps:
         assert _cli(env, "transition", row.id, "withdrew") == 2
         assert not files[0].exists(), "precondition: the crash left the file staged"
         monkeypatch.undo()
-        # The next locked write recovers first: the tracker was never committed.
+        # A dry run changes nothing, not even recovery.
         assert _cli(env, "transition", row.id, "withdrew", "--dry-run") == 0
+        assert not files[0].exists() and _leftovers(env["out"])
+        # The next real write recovers first: the tracker was never committed.
+        assert _cli(env, "add", "--company", "B", "--role", "R", "--url", "u2") == 0
         assert all(p.exists() for p in files)
         assert _leftovers(env["out"]) == []
+        [acme] = [r for r in iter_tracker_rows(env["app"]) if r.company == "Acme"]
+        assert acme.status == "queued"
 
     def test_crash_after_commit_is_finalized_on_next_run(self, env, monkeypatch, capsys):
         row, files = _queued_with_files(env)
@@ -653,6 +706,16 @@ class TestMigrateR2:
         assert migrate_tracker.main(self._args(env, "--apply")) == 0
         first = env["tmp"] / "applications.md.pre-migrate.bak"
         assert first.read_text(encoding="utf-8") == original
+
+    def test_existing_first_backup_is_kept_and_next_is_numbered(self, env):
+        first = env["tmp"] / "applications.md.pre-migrate.bak"
+        first.write_text("an earlier tracker's backup\n", encoding="utf-8")
+        env["app"].write_text("## Applications\n\n" + HEADER + "\n" + SEP + "\n" + _row() + "\n",
+                              encoding="utf-8")
+        source = env["app"].read_text(encoding="utf-8")
+        assert migrate_tracker.main(self._args(env, "--apply")) == 0
+        assert first.read_text(encoding="utf-8") == "an earlier tracker's backup\n"
+        assert (env["tmp"] / "applications.md.pre-migrate_2.bak").read_text(encoding="utf-8") == source
 
     def test_failed_write_leaves_tracker_intact(self, env, monkeypatch):
         env["app"].write_text("## Applications\n\n" + HEADER + "\n" + SEP + "\n" + _row() + "\n",
