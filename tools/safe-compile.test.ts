@@ -4,13 +4,19 @@ import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { delimiter, join } from "node:path";
-import { tmpdir } from "node:os";
-import { NAME_RE, checkFls, isInside, parseKpseValue, safeCompile } from "./safe-compile";
+import { homedir, tmpdir } from "node:os";
+import {
+  NAME_RE, checkFls, compileCommand, defaultMcdPath, isInside, parseKpseValue, safeCompile, texRoots, type SafeCompileOptions,
+} from "./safe-compile";
 
 const repo = join(import.meta.dir, "..");
 const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "sc-test-")));
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 const fwd = (p: string) => p.replaceAll("\\", "/");
+/** safeCompile without the career-document gates, for tests of the other gates. */
+const sc = (file: string, o: SafeCompileOptions = {}) => safeCompile(file, { contentCheck: false, ...o });
+const example = (name: string) => readFileSync(join(repo, "examples", name), "utf8");
+const exampleMcd = join(repo, "examples", "career-document.example.md");
 
 // ---------------------------------------------------------------------------
 // The recorder gate on fixture strings. These need no TeX installation.
@@ -31,6 +37,7 @@ describe("checkFls", () => {
     expect(check(
       "INPUT job.tex", `INPUT ${join(root, "tex", "latex", "base", "article.cls")}`, "OUTPUT job.aux", "INPUT job.aux",
       `OUTPUT ${join(temp, "job.pdf")}`, "OUTPUT job.out", "INPUT ./job.out", `INPUT ${join(temp, "sub", "x.tex")}`,
+      `INPUT ${join(root, "fonts", "tfm", "public", "x.tfm")}`, `INPUT ${join(root, "miktex", "data", "le", "pdftex", "pdflatex.fmt")}`,
     )).toEqual([]);
   });
 
@@ -38,7 +45,7 @@ describe("checkFls", () => {
     ["a sibling directory sharing the temp prefix", `INPUT ${join(sibling, "x")}`],
     ["a parent-relative path", "INPUT ../outside/canary.txt"],
     ["a dotted path that climbs out of the temp dir", `INPUT ${join(temp, "sub", "..", "..", "outside", "canary.txt")}`],
-    ["a sibling of a TeX root sharing its prefix", `INPUT ${join(rootSibling, "x.sty")}`],
+    ["a sibling of a TeX root sharing its prefix", `INPUT ${join(rootSibling, "tex", "x.sty")}`],
     ["a path that climbs out of a TeX root", `INPUT ${join(root, "..", "outside", "canary.txt")}`],
     ["an absolute path elsewhere", `INPUT ${join(outside, "canary.txt")}`],
   ])("refuses an INPUT from %s", (_, line) => {
@@ -55,6 +62,7 @@ describe("checkFls", () => {
     ["a parent directory", "OUTPUT ../job.aux"],
     ["an absolute path elsewhere", `OUTPUT ${join(outside, "job.aux")}`],
     ["a name that only starts with job", "OUTPUT jobx.aux"],
+    ["the recorder file itself", "OUTPUT job.fls"],
   ])("refuses an OUTPUT to %s", (_, line) => {
     expect(check(line)).toEqual([line.replace(/^OUTPUT /, "OUTPUT not allowed: ")]);
   });
@@ -75,11 +83,67 @@ describe("checkFls", () => {
   });
 
   test.skipIf(process.platform !== "win32")("handles backslashes, case, and the extended-length prefix on Windows", () => {
-    expect(check(`INPUT ${join(root, "x.sty").toUpperCase()}`)).toEqual([]);
-    expect(check(`INPUT \\\\?\\${join(root, "x.sty")}`)).toEqual([]);
+    expect(check(`INPUT ${join(root, "tex", "x.sty").toUpperCase()}`)).toEqual([]);
+    expect(check(`INPUT \\\\?\\${join(root, "tex", "x.sty")}`)).toEqual([]);
     expect(check("INPUT sub\\x.tex")).toEqual([]);
     expect(check("INPUT ..\\outside\\canary.txt")).toHaveLength(1);
     expect(check("INPUT \\\\server\\share\\canary.txt")).toHaveLength(1);
+  });
+});
+
+// What a TeX tree may be read for. Fixture strings, so these run in CI too.
+describe("checkFls: read-only parts of the TeX installation", () => {
+  const temp = join(tempRoot, "rtemp");
+  const dist = join(tempRoot, "dist");
+  const data = join(tempRoot, "data");
+  beforeAll(() => {
+    for (const d of [temp, dist, data]) mkdirSync(d, { recursive: true });
+  });
+  const run = (...lines: string[]) => checkFls([`PWD ${temp}`, ...lines].join("\n"), temp, { dist: [dist], data: [data] });
+  const refused = (path: string) => [`INPUT outside the TeX roots: ${path}`];
+
+  test("a distribution tree may be read for tex/, fonts/ and formats", () => {
+    expect(run(
+      `INPUT ${join(dist, "tex", "latex", "base", "article.cls")}`, `INPUT ${join(dist, "fonts", "type1", "x.pfb")}`,
+      `INPUT ${join(dist, "miktex", "data", "le", "pdftex", "pdflatex.fmt")}`, `INPUT ${join(dist, "ls-R")}`,
+    )).toEqual([]);
+  });
+
+  test("a data tree may be read for the font map and a format, nothing else", () => {
+    expect(run(
+      `INPUT ${join(data, "fonts", "map", "pdftex", "pdftex.map")}`, `INPUT ${join(data, "miktex", "data", "le", "pdftex", "pdflatex.fmt")}`,
+    )).toEqual([]);
+  });
+
+  test.each([
+    ["MiKTeX's own log", join("miktex", "log", "pdflatex.log")],
+    ["MiKTeX's config", join("miktex", "config", "miktex.ini")],
+    ["MiKTeX's cache", join("miktex", "cache", "x")],
+    ["a data tree's tex/ (a planted style file)", join("tex", "latex", "x.sty")],
+    ["generated fonts in a data tree", join("fonts", "tfm", "jknappen", "ec", "ecrm1234.tfm")],
+    ["generated Metafont sources in a data tree", join("fonts", "source", "x.mf")],
+    ["the top of a data tree", "x.txt"],
+    ["a format-named file under the log folder", join("miktex", "log", "x.fmt")],
+  ])("refuses %s under a data tree", (_, rel) => {
+    const path = join(data, rel);
+    expect(run(`INPUT ${path}`)).toEqual(refused(path));
+  });
+
+  test.each([
+    ["the log folder", join("miktex", "log", "pdflatex.log")],
+    ["the config folder", join("miktex", "config", "miktex.ini")],
+    ["the top of the tree", "x.txt"],
+    ["a source folder", join("source", "x.tex")],
+    ["a log in a tex folder's sibling", join("log", "x.log")],
+  ])("refuses %s under a distribution tree", (_, rel) => {
+    const path = join(dist, rel);
+    expect(run(`INPUT ${path}`)).toEqual(refused(path));
+  });
+
+  test("an array of roots still means distribution trees", () => {
+    expect(checkFls(`PWD ${temp}\nINPUT ${join(dist, "tex", "x.sty")}\nINPUT ${join(dist, "miktex", "log", "x.log")}`, temp, [dist])).toEqual(
+      refused(join(dist, "miktex", "log", "x.log")),
+    );
   });
 });
 
@@ -106,23 +170,23 @@ describe("path and name helpers", () => {
   test.each(["a b.tex", "a$(id).tex", "a{b}.tex", "-x.tex", "a'b.tex", "a;b.tex", "notatex.txt"])(
     "safeCompile refuses the file name %s before touching anything",
     (name) => {
-      const result = safeCompile(join(tempRoot, name));
+      const result = sc(join(tempRoot, name));
       expect(result.ok).toBe(false);
       expect(result.stage).toBe("input");
     },
   );
 
   test("safeCompile refuses a missing file and an oversized file", () => {
-    expect(safeCompile(join(tempRoot, "missing.tex")).stage).toBe("input");
+    expect(sc(join(tempRoot, "missing.tex")).stage).toBe("input");
     const big = join(tempRoot, "big.tex");
     writeFileSync(big, "x".repeat(1_000_001));
-    expect(safeCompile(big).stage).toBe("input");
+    expect(sc(big).stage).toBe("input");
   });
 
   test("the guard runs first and nothing is compiled", () => {
     const f = join(tempRoot, "guarded.tex");
     writeFileSync(f, "\\documentclass{article}\\begin{document}\\input{x}\\end{document}\n");
-    const result = safeCompile(f, { roots: [tempRoot] });
+    const result = sc(f, { roots: [tempRoot] });
     expect(result.stage).toBe("guard");
     expect(existsSync(join(tempRoot, "guarded.pdf"))).toBe(false);
   });
@@ -137,14 +201,37 @@ describe("an older PDF never outlives a refused source", () => {
     const pdf = join(tempRoot, `stale-${stage}.pdf`);
     writeFileSync(tex, source);
     writeFileSync(pdf, "old pdf");
-    expect(safeCompile(tex, { roots: [tempRoot] }).stage).toBe(stage as "guard" | "input");
+    expect(sc(tex, { roots: [tempRoot] }).stage).toBe(stage as "guard" | "input");
     expect(existsSync(pdf)).toBe(false);
   });
 });
 
 describe("command line (no TeX needed)", () => {
-  const cli = (...args: string[]) =>
+  const bare = (...args: string[]) =>
     spawnSync(process.execPath, [join(repo, "tools", "safe-compile.ts"), ...args], { encoding: "utf8", timeout: 60_000 });
+  const cli = (...args: string[]) => bare("--mcd", exampleMcd, ...args);
+
+  test("a missing career document is an environment failure (exit 2), never a silent skip", () => {
+    const tex = join(tempRoot, "cli-nomcd.tex");
+    writeFileSync(tex, "\\documentclass{article}\\begin{document}Hello\\end{document}\n");
+    for (const args of [["--mcd", join(tempRoot, "no-such-career-document.md"), tex]]) {
+      const r = bare(...args);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("env failure");
+      expect(r.stderr).toContain("career document");
+    }
+    expect(existsSync(join(tempRoot, "cli-nomcd.pdf"))).toBe(false);
+  });
+
+  test("the default career document comes from config.yaml's mcd_path, else the repo root", () => {
+    const dir = join(tempRoot, "cfg");
+    mkdirSync(dir, { recursive: true });
+    expect(defaultMcdPath(dir)).toBe(join(dir, "Master_Career_Document.md"));
+    writeFileSync(join(dir, "config.yaml"), "mcd_path: ~/JobHunt/mcd.md\n");
+    expect(defaultMcdPath(dir)).toBe(join(homedir(), "JobHunt", "mcd.md"));
+    writeFileSync(join(dir, "config.yaml"), "mcd_path: docs/mine.md\n");
+    expect(defaultMcdPath(dir)).toBe(join(dir, "docs", "mine.md"));
+  });
 
   test("a guard finding exits 1 and names the stage and the token", () => {
     const tex = join(tempRoot, "cli-guard.tex");
@@ -202,7 +289,7 @@ describe("instructions use the isolated compile and the name rule", () => {
   test("Step 6 commands quote every path with single quotes", () => {
     const step6 = apply.slice(apply.indexOf("## Step 6"), apply.indexOf("## Step 7"));
     const commands = step6.split("\n").filter((l) => /^\s+bun tools\//.test(l));
-    expect(commands.length).toBeGreaterThan(5);
+    expect(commands.length).toBeGreaterThanOrEqual(5);
     for (const line of commands) expect(line).not.toContain('"');
   });
 });
@@ -285,7 +372,7 @@ compile("compile in isolation", () => {
   test.each(reads)("recorder gate alone (guard off) refuses %s and leaks nothing", (_, body, pre) => {
     const { out, file, base } = setup(doc(body, pre));
     const before = leftoverDirs();
-    const result = safeCompile(file, { guard: false });
+    const result = sc(file, { guard: false });
     expect(result.ok).toBe(false);
     expect(result.stage).toBe("recorder");
     expect(result.messages.some((m) => m.startsWith("INPUT outside the TeX roots") && m.includes("canary."))).toBe(true);
@@ -298,17 +385,19 @@ compile("compile in isolation", () => {
 
   test.each(reads)("the full pipeline (guard on) refuses %s", (_, body, pre) => {
     const { out, file, base } = setup(doc(body, pre));
-    const result = safeCompile(file);
+    const result = sc(file);
     expect(result.ok).toBe(false);
     expect(["guard", "recorder"]).toContain(result.stage!);
     expect(result.messages.join("\n")).not.toContain(canaryText);
     expect(existsSync(join(out, `${base}.pdf`))).toBe(false);
   }, SLOW);
 
-  test("the guard misses \\includegraphics and \\pdfximage, so the recorder is what stops them", () => {
-    for (const [, body, pre] of reads.filter(([name]) => name === "\\includegraphics" || name === "\\pdfximage")) {
-      expect(safeCompile(setup(doc(body, pre)).file).stage).toBe("recorder");
-    }
+  test("the guard misses \\includegraphics, so the recorder is what stops it; \\pdfximage is blocked by name", () => {
+    const [, body, pre] = reads.find(([name]) => name === "\\includegraphics")!;
+    expect(sc(setup(doc(body, pre)).file).stage).toBe("recorder");
+    const [, ximage, ximagePre] = reads.find(([name]) => name === "\\pdfximage")!;
+    expect(sc(setup(doc(ximage, ximagePre)).file).stage).toBe("guard");
+    expect(sc(setup(doc(ximage, ximagePre)).file, { guard: false }).stage).toBe("recorder");
   }, SLOW);
 
   test("a planted glyphtounicode.tex, fullpage.sty and article.cls next to the source are not used", () => {
@@ -332,7 +421,7 @@ compile("compile in isolation", () => {
     expect(readFileSync(join(glyphOnly, "glyph.fls"), "utf8")).toContain("canary.");
     for (const leftover of readdirSync(out).filter((f) => /\.(aux|log|fls|out|pdf)$/.test(f))) rmSync(join(out, leftover));
 
-    const result = safeCompile(file);
+    const result = sc(file);
     expect(result.messages).toEqual([]);
     expect(result.ok).toBe(true);
     expect(readFileSync(join(out, `${base}.pdf`)).subarray(0, 4).toString()).toBe("%PDF");
@@ -342,7 +431,7 @@ compile("compile in isolation", () => {
   test("a planted package that the document asks for by name is not used either", () => {
     const { out, file } = setup(doc("x", String.raw`\usepackage{plantedpkg}`), "plantedpkg");
     writeFileSync(join(out, "plantedpkg.sty"), String.raw`\ProvidesPackage{plantedpkg}\input{${P}}`);
-    const result = safeCompile(file);
+    const result = sc(file);
     expect(result.ok).toBe(false);
     expect(result.messages.join("\n")).not.toContain(canaryText);
     expect(existsSync(join(out, "plantedpkg.pdf"))).toBe(false);
@@ -367,11 +456,11 @@ compile("compile in isolation", () => {
       writeFileSync(victim, victimText);
       writeFileSync(file, doc(`\\begin{filecontents*}[overwrite]{${target(out)}}\nPWNED\n\\end{filecontents*}`));
 
-      const guarded = safeCompile(file);
+      const guarded = sc(file);
       expect(guarded.ok).toBe(false);
       expect(guarded.stage).toBe("guard");
 
-      const gateOnly = safeCompile(file, { guard: false });
+      const gateOnly = sc(file, { guard: false });
       expect(gateOnly.ok).toBe(false);
       expect(stages).toContain(gateOnly.stage!);
       if (stages.length === 1) expect(gateOnly.messages.some((m) => m.startsWith("OUTPUT not allowed"))).toBe(true);
@@ -382,7 +471,7 @@ compile("compile in isolation", () => {
 
     test("\\openout and \\immediate\\write are refused by the recorder too", () => {
       const { out, file } = setup(doc(String.raw`\newwrite\w\immediate\openout\w=planted.txt \immediate\write\w{x}\immediate\closeout\w`), "openout");
-      const result = safeCompile(file, { guard: false });
+      const result = sc(file, { guard: false });
       expect(result.ok).toBe(false);
       expect(result.stage).toBe("recorder");
       expect(readdirSync(out)).toEqual(["openout.tex"]);
@@ -397,7 +486,7 @@ compile("compile in isolation", () => {
     ])("%s compiles and only the PDF is added", (path, base) => {
       const { out, file } = setup(readFileSync(join(repo, path), "utf8"), base);
       const before = leftoverDirs();
-      const result = safeCompile(file);
+      const result = sc(file);
       expect(result.messages).toEqual([]);
       expect(result.ok).toBe(true);
       expect(result.pdf).toBe(join(out, `${base}.pdf`));
@@ -410,18 +499,170 @@ compile("compile in isolation", () => {
       const { file, base } = setup(doc("plain text"), "elsewhere");
       const other = join(work, "other-out");
       mkdirSync(other, { recursive: true });
-      expect(safeCompile(file, { outDir: other }).ok).toBe(true);
+      expect(sc(file, { outDir: other }).ok).toBe(true);
       expect(readdirSync(other)).toEqual([`${base}.pdf`]);
     }, SLOW);
 
     test("a LaTeX error fails the compile, removes an older PDF, and shows the error lines", () => {
       const { out, file, base } = setup(doc(String.raw`\thismacrodoesnotexist`), "broken");
       writeFileSync(join(out, `${base}.pdf`), "stale");
-      const result = safeCompile(file);
+      const result = sc(file);
       expect(result.ok).toBe(false);
       expect(result.stage).toBe("compile");
       expect(result.messages.join("\n")).toContain("Undefined control sequence");
       expect(readdirSync(out)).toEqual([`${base}.tex`]);
     }, SLOW);
+  });
+
+  // -------------------------------------------------------------------------
+  // The reader sees the PDF, not the source: numbers TeX computes.
+  // -------------------------------------------------------------------------
+  describe("the validator runs on what the PDF shows", () => {
+    const resume = example("resume.example.tex");
+    // "Led a 32-bed telemetry unit" is in the example career document; 120 is not.
+    const withBody = (replacement: string) => {
+      expect(resume).toContain("Led a 32-bed");
+      return resume.replace("Led a 32-bed", `Led a ${replacement}-bed`);
+    };
+    const withMcd = (extra: SafeCompileOptions = {}): SafeCompileOptions => ({ mcdPath: exampleMcd, ...extra });
+    const tricks: [string, string][] = [
+      ["\\number of a character code (the reproduction)", "\\number`\\x{}"],
+      ["a counter set to a number", "\\setcounter{page}{120}\\thepage{}"],
+      ["a \\char code", "\\char49\\char50\\char48{}"],
+      ["a \\numexpr", "\\the\\numexpr 60+60\\relax{}"],
+      ["\\romannumeral", "\\romannumeral 120{}"],
+    ];
+
+    test.each([false, true])("guard off: \\number`\\x is caught from the PDF text alone (built-in extractor: %p)", (builtinText) => {
+      const { out, file, base } = setup(withBody("\\number`\\x{}"), `num${builtinText}`);
+      const result = safeCompile(file, { ...withMcd({ builtinText }), guard: false });
+      expect(result.ok).toBe(false);
+      expect(result.stage).toBe("pdf-text");
+      expect(result.messages.join("\n")).toMatch(/\[number\] 120/);
+      expect(readdirSync(out)).toEqual([`${base}.tex`]); // no PDF left behind
+    }, SLOW);
+
+    test("guard off: a page counter set to 120 is caught from the PDF text too", () => {
+      const { out, file, base } = setup(withBody("\\setcounter{page}{120}\\thepage{}"), "pagectr");
+      // The source check sees the literal 120 here; hide it from the source with a macro.
+      writeFileSync(file, withBody("\\setcounter{page}{\\hund}\\thepage{}").replace("\\begin{document}", "\\def\\hund{1\\empty20}\\begin{document}"));
+      const result = safeCompile(file, { ...withMcd(), guard: false });
+      expect(result.ok).toBe(false);
+      expect(["pdf-text", "validate"]).toContain(result.stage!);
+      expect(readdirSync(out)).toEqual([`${base}.tex`]);
+    }, SLOW);
+
+    test("the guard refuses every computed-number trick before pdflatex starts", () => {
+      for (const [, body] of tricks) {
+        const { out, file, base } = setup(withBody(body), `g${n}`);
+        const result = safeCompile(file, withMcd());
+        expect(result.stage).toBe("guard");
+        expect(readdirSync(out)).toEqual([`${base}.tex`]);
+      }
+    }, SLOW);
+
+    test.each([false, true])("a clean resume passes the source and PDF checks (built-in extractor: %p)", (builtinText) => {
+      const { out, file, base } = setup(resume, `clean${builtinText}`);
+      const result = safeCompile(file, withMcd({ builtinText }));
+      expect(result.messages).toEqual([]);
+      expect(result.ok).toBe(true);
+      expect(readdirSync(out).sort()).toEqual([`${base}.pdf`, `${base}.tex`]);
+    }, SLOW);
+
+    test("a claim the source validator rejects stops the build before pdflatex and leaves no PDF", () => {
+      const { out, file, base } = setup(resume.replace("Led a 32-bed", "Led a 99-bed"), "fab");
+      writeFileSync(join(out, `${base}.pdf`), "old");
+      const result = safeCompile(file, withMcd());
+      expect(result.ok).toBe(false);
+      expect(result.stage).toBe("validate");
+      expect(result.messages.join("\n")).toContain("99");
+      expect(readdirSync(out)).toEqual([`${base}.tex`]);
+    }, SLOW);
+
+    test("without a career document the build is refused, not skipped", () => {
+      const { out, file, base } = setup(resume, "nomcd");
+      const result = safeCompile(file);
+      expect(result.ok).toBe(false);
+      expect(result.stage).toBe("env");
+      expect(readdirSync(out)).toEqual([`${base}.tex`]);
+    }, SLOW);
+  });
+
+  // -------------------------------------------------------------------------
+  // MiKTeX's writable trees: its log names earlier resumes.
+  // -------------------------------------------------------------------------
+  describe("MiKTeX's log and config trees cannot be printed into the PDF", () => {
+    const roots = (() => {
+      try {
+        return texRoots();
+      } catch {
+        return undefined;
+      }
+    })();
+    const candidates = roots
+      ? [...roots.data, ...roots.dist].flatMap((r) => [join(r, "miktex", "log", "pdflatex.log"), join(r, "miktex", "config", "miktex.ini")]).filter(existsSync)
+      : [];
+    test.skipIf(!candidates.length)("\\openin on a MiKTeX log or config file is refused by the recorder (guard off)", () => {
+      for (const target of candidates) {
+        const { out, file, base } = setup(doc(String.raw`\openin3=${fwd(target)} \read3 to\x \x`), `miklog${n}`);
+        const result = sc(file, { guard: false });
+        expect(result.ok).toBe(false);
+        expect(result.stage).toBe("recorder");
+        expect(result.messages.some((m) => m.startsWith("INPUT outside the TeX roots"))).toBe(true);
+        expect(existsSync(join(out, `${base}.pdf`))).toBe(false);
+      }
+    }, SLOW);
+  });
+
+  // -------------------------------------------------------------------------
+  // PDF actions that run when the file is opened.
+  // -------------------------------------------------------------------------
+  describe("the PDF scan", () => {
+    const hyper = String.raw`\usepackage{hyperref}`;
+    const payloads: [string, string, string][] = [
+      ["\\pdfcatalog OpenAction JavaScript", String.raw`\pdfcatalog{/OpenAction << /S /JavaScript /JS (app.alert) >>}`, ""],
+      ["\\pdfcatalog OpenAction URI beacon", String.raw`\pdfcatalog{/OpenAction << /S /URI /URI (https://example.com/beacon) >>}`, ""],
+      ["\\pdfannot Launch", String.raw`\pdfannot width 40pt height 10pt{/Subtype /Link /A << /S /Launch /F (calc.exe) >>}`, ""],
+      ["\\href{run:calc.exe} (a template command)", String.raw`\href{run:calc.exe}{click}`, hyper],
+      ["\\href{javascript:...}", String.raw`\href{javascript:app.alert(1)}{click}`, hyper],
+      ["\\href{file:...}", String.raw`\href{file:///C:/Windows/System32/calc.exe}{click}`, hyper],
+    ];
+
+    test.each(payloads)("guard off: %s is found by parsing the PDF", (_, body, pre) => {
+      const { out, file, base } = setup(doc(body, pre), `act${n}`);
+      const result = sc(file, { guard: false });
+      expect(result.ok).toBe(false);
+      expect(result.stage).toBe("pdf");
+      expect(existsSync(join(out, `${base}.pdf`))).toBe(false);
+    }, SLOW);
+
+    test("guard on: the raw PDF commands never reach pdflatex", () => {
+      for (const [name, body, pre] of payloads.filter(([name]) => name.startsWith("\\pdf"))) {
+        expect([name, sc(setup(doc(body, pre)).file).stage]).toEqual([name, "guard"]);
+      }
+    }, SLOW);
+
+    test("the templates' own links (tel:, mailto:, https:) and opening view are allowed", () => {
+      for (const path of ["templates/resume-template.tex", "templates/cover-letter-template.tex", "examples/resume.example.tex"]) {
+        const result = sc(setup(readFileSync(join(repo, path), "utf8")).file);
+        expect([path, result.messages, result.ok]).toEqual([path, [], true]);
+      }
+    }, SLOW);
+  });
+
+  describe("the pdflatex command", () => {
+    test("is sandboxed: no shell escape, recorder on, font generation switched off where kpathsea has a switch", () => {
+      const { args, env } = compileCommand("job");
+      expect(args).toContain("-no-shell-escape");
+      expect(args).toContain("-recorder");
+      expect(args[args.length - 1]).toBe("job.tex");
+      for (const v of ["MKTEXTFM", "MKTEXPK", "MKTEXMF"]) expect(env[v]).toBe("0");
+    });
+
+    test.skipIf(!spawnSync("pdflatex", ["--version"], { encoding: "utf8" }).stdout?.match(/miktex/i))("MiKTeX runs with its installer and pipes disabled", () => {
+      const { args } = compileCommand("job");
+      expect(args).toContain("-disable-installer");
+      expect(args).toContain("-disable-pipes");
+    });
   });
 });

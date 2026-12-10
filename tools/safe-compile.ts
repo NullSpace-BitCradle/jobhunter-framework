@@ -1,19 +1,31 @@
 #!/usr/bin/env bun
 // Compile LLM-written LaTeX in isolation, and refuse the result if TeX touched
-// anything it should not have.
+// anything it should not have or the PDF does not say what the career document
+// supports.
 //
 // A regex cannot tell what TeX will read (category codes, \csname, \verb and
 // macro tricks all defeat it), so tex-guard.ts is only a cheap first pass. The
-// real gate is the recorder: the single .tex is copied into a fresh, empty
-// temp directory, pdflatex runs there with -recorder, and the .fls file is
-// checked line by line.
+// real gates are:
 //
-//   INPUT  allowed: anything inside the temp dir (it started with only job.tex),
-//          or under the TeX installation's own roots (kpsewhich).
-//   OUTPUT allowed: job.<aux|log|out|...> at the top level of the temp dir.
+//   1. The recorder. The single .tex is copied into a fresh, empty temp
+//      directory, pdflatex runs there with -recorder, and the .fls file is
+//      checked line by line.
+//        INPUT  allowed: anything inside the temp dir (it started with only
+//               job.tex), or a read-only part of the TeX installation: tex/ and
+//               fonts/ under the distribution trees, format (.fmt) files, the
+//               font map, and the file-name database. MiKTeX's log, config and
+//               cache trees are never readable: a resume could print them into
+//               the PDF.
+//        OUTPUT allowed: job.<aux|log|out|...> at the top level of the temp dir.
+//   2. The PDF scan (pdf-inspect.ts): no script, launch, attachment or odd link.
+//   3. The validator on what the reader sees. The career-document check runs on
+//      the .tex and on the text extracted from the PDF (pdftotext, or the small
+//      built-in extractor), because TeX can compute numbers the source never
+//      spells out (\number`\x prints 120).
 //
-// Only the PDF is copied back. On any violation nothing is copied and the log
-// is not echoed (TeX error context prints the line it just read).
+// Only the PDF is copied back, and only after every gate passed. On any
+// violation nothing is copied and the log is not echoed (TeX error context
+// prints the line it just read).
 
 import { spawnSync } from "node:child_process";
 import {
@@ -21,20 +33,23 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
+import { extractPdfText, scanPdfActions } from "./pdf-inspect";
 import { findUnsafeTex } from "./tex-guard";
+import { validate, type Finding } from "./validate";
 
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_TEX_BYTES = 1_000_000;
 const JOB = "job";
-const OUTPUT_EXTS = new Set(["aux", "log", "out", "toc", "lof", "lot", "pdf", "fls"]);
-// Trees to read from. TEXMF is the union some distributions (Debian's TeX Live)
-// extend with extra trees; TEXMFHOME, the user-writable tree, is subtracted below.
-const ROOT_VARS = [
-  "TEXMFROOT", "TEXMFDIST", "TEXMFMAIN", "TEXMFLOCAL", "TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFVAR", "TEXMFCONFIG", "TEXMF",
-];
+// `fls` is not here: a normal compile never writes it, so a write to it is a forgery.
+const OUTPUT_EXTS = new Set(["aux", "log", "out", "toc", "lof", "lot", "pdf"]);
+// Read-only distribution trees. TEXMFHOME, the user-writable tree, is subtracted below.
+const DIST_VARS = ["TEXMFROOT", "TEXMFDIST", "TEXMFMAIN", "TEXMFLOCAL", "TEXMF"];
+// Trees a program writes to (MiKTeX's data and config roots, TeX Live's texmf-var): only
+// the format and the font map may be read from them.
+const DATA_VARS = ["TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFVAR", "TEXMFCONFIG"];
 const CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 
-export type Stage = "input" | "guard" | "env" | "compile" | "recorder" | "output";
+export type Stage = "input" | "guard" | "env" | "validate" | "compile" | "recorder" | "pdf" | "pdf-text" | "output";
 export interface SafeCompileResult {
   ok: boolean;
   stage?: Stage;
@@ -43,13 +58,28 @@ export interface SafeCompileResult {
 }
 export interface SafeCompileOptions {
   outDir?: string;
-  /** Run tex-guard first (default true). Tests turn it off to exercise the recorder gate alone. */
+  /** Run tex-guard first (default true). Tests turn it off to exercise the later gates alone. */
   guard?: boolean;
   /** TeX roots to allow; default: asked from kpsewhich. */
-  roots?: string[];
+  roots?: string[] | TexRoots;
   timeoutMs?: number;
   /** Test hook: keep the temp dir and report its path in messages. */
   keepTemp?: boolean;
+  /** Master Career Document the .tex and the PDF text are checked against. Required unless contentCheck is false. */
+  mcdPath?: string;
+  /** Job description: an extra source for a cover letter. Never for a resume. */
+  jdPath?: string;
+  /** Test hook: skip the career-document checks (the PDF scan still runs). Default true. */
+  contentCheck?: boolean;
+  /** Test hook: do not use pdftotext even if it is installed. */
+  builtinText?: boolean;
+}
+
+export interface TexRoots {
+  /** Distribution trees: tex/, fonts/ and formats may be read. */
+  dist: string[];
+  /** Writable data and config trees: only formats and the font map may be read. */
+  data: string[];
 }
 
 // ---------------------------------------------------------------- paths
@@ -118,7 +148,7 @@ export function parseKpseValue(value: string): string[] {
     .filter(Boolean);
 }
 
-export function texRoots(): string[] {
+export function texRoots(): TexRoots {
   const query = (name: string): string[] => {
     const r = spawnSync("kpsewhich", [`-var-value=${name}`], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] });
     if (r.error) throw new Error(`cannot run kpsewhich: ${r.error.message}`);
@@ -126,23 +156,41 @@ export function texRoots(): string[] {
       .filter((dir) => parse(dir).root && existsSync(dir) && statSync(dir).isDirectory())
       .map((dir) => canon(dir));
   };
-  const found = new Set(ROOT_VARS.flatMap(query));
-  for (const dir of query("TEXMFHOME")) found.delete(dir);
   const home = canon(homedir());
-  const roots = [...found].filter((r) => {
+  const homeTrees = new Set(query("TEXMFHOME").map(key));
+  const usable = (r: string) =>
     // A root that is a filesystem root, the home dir, or above it would allow reading everything.
-    return parse(r).root.replace(/[\\/]+$/, "") !== r.replace(/[\\/]+$/, "") && !isInside(home, r);
-  });
-  if (!roots.length) throw new Error("kpsewhich reported no usable TeX roots");
-  return roots;
+    parse(r).root.replace(/[\\/]+$/, "") !== r.replace(/[\\/]+$/, "") && !isInside(home, r) && !homeTrees.has(key(r));
+  const data = [...new Set(DATA_VARS.flatMap(query))].filter(usable);
+  const dataKeys = new Set(data.map(key));
+  // TEXMF is the union some distributions extend; a writable tree in it stays writable.
+  const dist = [...new Set(DIST_VARS.flatMap(query))].filter((r) => usable(r) && !dataKeys.has(key(r)));
+  if (!dist.length) throw new Error("kpsewhich reported no usable TeX roots");
+  return { dist, data };
 }
 
 // ---------------------------------------------------------------- recorder
 
+const normalizeRoots = (roots: string[] | TexRoots): TexRoots => (Array.isArray(roots) ? { dist: roots, data: [] } : roots);
+
+/** `rel` is the path below its root, lower-cased where the file system ignores case, with / separators. */
+function readableBelowRoot(rel: string, dataTree: boolean): boolean {
+  // MiKTeX keeps its log (which names earlier resumes), config and caches here.
+  if (/(^|\/)miktex\/(log|config|cache|lock)(\/|$)/.test(rel)) return false;
+  const name = rel.slice(rel.lastIndexOf("/") + 1);
+  if (name.endsWith(".fmt") || name === "ls-r" || name.endsWith(".fndb")) return true;
+  if (dataTree) return rel.startsWith("fonts/map/");
+  return rel.startsWith("tex/") || rel.startsWith("fonts/");
+}
+
 /** Violations in a .fls file; an empty list means every read and write was allowed. */
-export function checkFls(fls: string, tempDir: string, roots: string[]): string[] {
+export function checkFls(fls: string, tempDir: string, rootSet: string[] | TexRoots): string[] {
   const temp = canon(tempDir);
-  const rootList = roots.map((r) => canon(r));
+  const { dist, data } = normalizeRoots(rootSet);
+  const trees = [
+    ...dist.map((r) => ({ root: canon(r), data: false })),
+    ...data.map((r) => ({ root: canon(r), data: true })),
+  ];
   const violations: string[] = [];
   let sawPwd = false;
   for (const raw of fls.split(/\r?\n/)) {
@@ -160,8 +208,13 @@ export function checkFls(fls: string, tempDir: string, roots: string[]): string[
     }
     const full = canon(path, temp);
     if (kind === "INPUT") {
-      if (isInside(full, temp) || rootList.some((r) => isInside(full, r))) continue;
-      violations.push(`INPUT outside the TeX roots: ${path}`);
+      if (isInside(full, temp)) continue;
+      const ok = trees.some((t) => {
+        if (!isInside(full, t.root)) return false;
+        const rel = key(full).slice(key(t.root).replace(/[\\/]+$/, "").length).replace(/\\/g, "/").replace(/^\/+/, "");
+        return readableBelowRoot(rel, t.data);
+      });
+      if (!ok) violations.push(`INPUT outside the TeX roots: ${path}`);
     } else {
       const rel = isInside(full, temp) ? full.slice(temp.length).replace(/^[\\/]+/, "") : null;
       const dot = rel === null ? -1 : rel.lastIndexOf(".");
@@ -182,9 +235,68 @@ function logExcerpt(log: string): string[] {
   return out.slice(0, 40);
 }
 
+// ---------------------------------------------------------------- pdflatex command
+
+let miktexCache: boolean | undefined;
+function isMiktex(): boolean {
+  if (miktexCache === undefined) {
+    const r = spawnSync("pdflatex", ["--version"], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
+    miktexCache = /miktex/i.test(r.stdout ?? "");
+  }
+  return miktexCache;
+}
+
+/**
+ * Flags and environment for the sandboxed pdflatex.
+ *
+ * MiKTeX (verified on 25.12): -disable-installer stops package installs and -disable-pipes
+ * stops \openin|"cmd". MiKTeX has NO switch for on-the-fly font generation: its source sets
+ * the flag true and only the DVI previewer clears it, and the -no-mktex option exists only
+ * as an unsupported stub that aborts pdflatex. A missing font therefore still starts
+ * miktex-maketfm and Metafont outside the recorder. What stops it here is that tex-guard
+ * refuses every way a document names a font, and that the recorder refuses to read any
+ * generated font file (only fonts/map may be read from MiKTeX's data tree).
+ *
+ * TeX Live: the MKTEX* variables below are kpathsea's documented switches for generating
+ * tex, tfm, pk and mf files; there is no installer. Not verified on TeX Live.
+ */
+export function compileCommand(base: string): { args: string[]; env: NodeJS.ProcessEnv } {
+  const args = ["-no-shell-escape", "-recorder", "-interaction=nonstopmode", "-halt-on-error"];
+  if (isMiktex()) args.push("-disable-installer", "-disable-pipes");
+  args.push(`${base}.tex`);
+  const env = { ...process.env };
+  for (const v of ["MKTEXTEX", "MKTEXPK", "MKTEXMF", "MKTEXTFM", "MKTEXFMT", "MKTEXOCP", "MKTEXOFM"]) env[v] = "0";
+  return { args, env };
+}
+
+// ---------------------------------------------------------------- PDF text
+
+let pdftotextCache: boolean | undefined;
+// `pdftotext -v` exits 0 (poppler) or 99 (xpdf); only "cannot start" means it is absent.
+const havePdftotext = () => (pdftotextCache ??= !spawnSync("pdftotext", ["-v"], { stdio: "ignore", timeout: 30_000 }).error);
+
+/** The text a reader sees: pdftotext when installed, otherwise the built-in extractor. Errors fail closed. */
+export function pdfText(pdfPath: string, builtin = false): { text?: string; via: string; error?: string } {
+  if (!builtin && havePdftotext()) {
+    const r = spawnSync("pdftotext", ["-enc", "UTF-8", "-nopgbrk", basename(pdfPath), "-"], {
+      cwd: dirname(pdfPath), encoding: "utf8", timeout: 120_000, maxBuffer: 32 * 1024 * 1024,
+    });
+    if (r.status !== 0) return { via: "pdftotext", error: `pdftotext failed (${r.error?.message ?? `exit ${r.status}`})` };
+    return { text: r.stdout, via: "pdftotext" };
+  }
+  const got = extractPdfText(readFileSync(pdfPath));
+  if (got.errors.length) return { via: "built-in extractor", error: got.errors.slice(0, 5).join("; ") };
+  return { text: got.text, via: "built-in extractor" };
+}
+
 // ---------------------------------------------------------------- compile
 
 const fail = (stage: Stage, ...messages: string[]): SafeCompileResult => ({ ok: false, stage, messages });
+
+const describeFindings = (name: string, findings: Finding[], limit = 25) => [
+  `${findings.length} claim(s) in ${name} are not in the career document${findings.length > limit ? ` (first ${limit})` : ""}:`,
+  ...findings.slice(0, limit).map((f) => `  line ${f.line}  [${f.kind}] ${f.token}  ${f.context}`.slice(0, 260)),
+];
 
 export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): SafeCompileResult {
   const source = resolve(texPath);
@@ -214,6 +326,20 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
   if (st.size > MAX_TEX_BYTES) return fail("input", `file is larger than ${MAX_TEX_BYTES} bytes`);
   const bytes = readFileSync(source);
 
+  // The career document is required: a build that cannot check the claims must not produce a PDF.
+  const check = opts.contentCheck !== false;
+  let mcd = "";
+  let extra: string[] = [];
+  if (check) {
+    if (!opts.mcdPath) return fail("env", "a career document is required: pass --mcd <path> (or set mcd_path in config.yaml)");
+    try {
+      mcd = readFileSync(opts.mcdPath, "utf8");
+      if (opts.jdPath) extra = [readFileSync(opts.jdPath, "utf8")];
+    } catch (err) {
+      return fail("env", `cannot read the career document or job description: ${(err as Error).message}`);
+    }
+  }
+
   if (opts.guard !== false) {
     const findings = findUnsafeTex(bytes.toString("utf8"));
     if (findings.length) {
@@ -221,9 +347,12 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
     }
   }
 
-  let roots: string[];
+  const sourceFindings: Finding[] = check ? validate(bytes.toString("utf8"), mcd, { format: "tex", extraSources: extra }).findings : [];
+  if (sourceFindings.length) return fail("validate", ...describeFindings(name, sourceFindings));
+
+  let roots: TexRoots;
   try {
-    roots = opts.roots ?? texRoots();
+    roots = opts.roots ? normalizeRoots(opts.roots) : texRoots();
   } catch (err) {
     return fail("env", (err as Error).message);
   }
@@ -231,12 +360,11 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
   const temp = mkdtempSync(join(canon(tmpdir()), "safe-compile-"));
   try {
     writeFileSync(join(temp, `${JOB}.tex`), bytes);
+    const cmd = compileCommand(JOB);
     for (const pass of [1, 2]) {
-      const r = spawnSync(
-        "pdflatex",
-        ["-no-shell-escape", "-recorder", "-interaction=nonstopmode", "-halt-on-error", `${JOB}.tex`],
-        { cwd: temp, stdio: ["ignore", "pipe", "pipe"], timeout: opts.timeoutMs ?? 180_000, maxBuffer: 32 * 1024 * 1024 },
-      );
+      const r = spawnSync("pdflatex", cmd.args, {
+        cwd: temp, env: cmd.env, stdio: ["ignore", "pipe", "pipe"], timeout: opts.timeoutMs ?? 180_000, maxBuffer: 32 * 1024 * 1024,
+      });
       if (r.error && (r.error as NodeJS.ErrnoException).code === "ENOENT") return fail("env", "pdflatex not found on PATH");
 
       // Judge what TeX touched before saying anything about why it failed.
@@ -255,6 +383,19 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
     }
     const pdf = join(temp, `${JOB}.pdf`);
     if (!existsSync(pdf) || statSync(pdf).size === 0) return fail("compile", "pdflatex exited 0 but wrote no PDF");
+
+    const actions = scanPdfActions(readFileSync(pdf));
+    if (actions.length) return fail("pdf", "the PDF carries something that runs, fetches or hides data; refused:", ...actions.slice(0, 20));
+
+    if (check) {
+      const got = pdfText(pdf, opts.builtinText);
+      if (got.error || got.text === undefined) return fail("pdf-text", `cannot read the text of the PDF (${got.via}): ${got.error}`);
+      if (!got.text.trim()) return fail("pdf-text", `the PDF shows no text (${got.via})`);
+      const pdfFindings = validate(got.text, mcd, { format: "text", extraSources: extra }).findings;
+      if (pdfFindings.length) {
+        return fail("pdf-text", `the text the PDF shows (${got.via}) does not match the .tex checks:`, ...describeFindings("the PDF text", pdfFindings));
+      }
+    }
     copyFileSync(pdf, target);
     return { ok: true, messages: opts.keepTemp ? [`temp: ${temp}`] : [], pdf: target };
   } finally {
@@ -262,21 +403,48 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
   }
 }
 
+// ---------------------------------------------------------------- command line
+
+/** mcd_path from the repo's config.yaml (~ expanded), else Master_Career_Document.md at the repo root. */
+export function defaultMcdPath(repoRoot: string): string {
+  const expand = (p: string) => (p === "~" || p.startsWith("~/") || p.startsWith("~\\") ? join(homedir(), p.slice(1)) : p);
+  const cfg = join(repoRoot, "config.yaml");
+  if (existsSync(cfg)) {
+    try {
+      const parsed = (Bun as unknown as { YAML: { parse(s: string): { mcd_path?: unknown } } }).YAML.parse(readFileSync(cfg, "utf8"));
+      if (typeof parsed?.mcd_path === "string" && parsed.mcd_path) return resolve(repoRoot, expand(parsed.mcd_path));
+    } catch {
+      /* fall through to the default */
+    }
+  }
+  return join(repoRoot, "Master_Career_Document.md");
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   let outDir: string | undefined;
+  let mcdPath: string | undefined;
+  let jdPath: string | undefined;
   const files: string[] = [];
+  let usage = false;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--out-dir") outDir = args[++i];
-    else files.push(args[i]);
+    const a = args[i];
+    if (a === "--out-dir" || a === "--mcd" || a === "--jd") {
+      const v = args[++i];
+      if (v === undefined) usage = true;
+      else if (a === "--out-dir") outDir = v;
+      else if (a === "--mcd") mcdPath = v;
+      else jdPath = v;
+    } else files.push(a);
   }
-  if (!files.length || (args.includes("--out-dir") && !outDir)) {
-    console.error("Usage: bun tools/safe-compile.ts <file.tex> [file.tex ...] [--out-dir <dir>]");
+  if (!files.length || usage) {
+    console.error("Usage: bun tools/safe-compile.ts [--mcd <career document>] [--jd <job description, cover letters only>] [--out-dir <dir>] <file.tex> [file.tex ...]");
     process.exit(2);
   }
+  mcdPath ??= defaultMcdPath(join(import.meta.dir, ".."));
   let code = 0;
   for (const file of files) {
-    const result = safeCompile(file, { outDir });
+    const result = safeCompile(file, { outDir, mcdPath, jdPath });
     if (result.ok) {
       console.log(`OK ${result.pdf}`);
       continue;

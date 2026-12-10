@@ -6,12 +6,17 @@ This patch targets `tools/validate.ts` from ats-resume-agent `v1.3.0` (`94b45005
 
 Today the validator accepts a resume date range if each endpoint appears *anywhere* in the career document, so two roles can trade dates unnoticed. The patch binds each range to the career-document entry it labels.
 
-- **Whose entry.** An employer heading (`\headingBf`) is paired with the role heading that directly follows it. Every other role heading (`\headingIt`) inherits the most recent employer heading in the same section, however far down the bullet list it sits. A `\section`, `\tinysection` or `\subsection` ends the inheritance.
+- **Whose entry.** An employer heading (`\headingBf`) is paired with the role heading that directly follows it. A role heading (`\headingIt`) is bound, in this order, to:
+  1. the employer heading directly below it with nothing between (a title-first layout);
+  2. otherwise the most recent employer heading in the same section, however far down the bullet list it sits (a `\section`, `\tinysection` or `\subsection` ends the inheritance);
+  3. otherwise nothing. A role heading with no employer is checked against its title alone, and only when the title names exactly one career-document entry: "Engineer" at two employers could take either one's dates, so its dates are reported.
 - **Which entry matches.** A career-document scope (heading with its sub-headings, bullet, or table row) is the entry if its own first line names at least one part of the resume heading and its first line plus its ancestors' first lines name all of them. If no scope carries all the parts (the role is only mentioned in a body line, say), the employer alone has to hold the dates.
 - **Where the dates may be.** In the entry's full text, or in the *own lines* of any scope above it (a parent heading's tenure line). A parent's other children never count, so a sibling role's dates cannot lend themselves to another role.
-- **How the range is matched.** Every endpoint, in order, anywhere in that text. So "September 2015 through February 2019", separate `**Start:**` and `**End:**` lines and table cells all work. A year alone matches any month of that year. `Present`, `Current`, `Now` and `Today` are the same endpoint, but only after a separator (`-`, `to`, `through`, `until`), a label (`End:`) or a table `|`, so "this is now the standard" in a bullet does not make an ended role open-ended. On the resume side `-`, `--`, en and em dashes, `to`, `through`, `thru`, `until` and `till` separate the endpoints.
-
+- **How the range is matched.** Every endpoint, in order, anywhere in that text. So "September 2015 through February 2019", separate `**Start:**` and `**End:**` lines and table cells all work. A year alone matches any month of that year. On the resume side `-`, `--`, en and em dashes, `to`, `through`, `thru`, `until` and `till` separate the endpoints.
+- **What counts as Present.** `Present`, `Current`, `Now` and `Today` are the same endpoint, but only where the career document uses one as the end of a range, judged on the source line the word is on: after a date and a separator ("March 2019 - Present", "2019 through Current"), after an end label ("**End:** Current", "Until: Present"), or alone in a table cell ("| Present |"). A bullet that starts "- Present findings to the board", a line "Focus: current", or "asked to present the results" does not make an ended role open-ended.
 - **Tenure on an employer heading.** A date on `\headingBf` may run from one role's start to another role's end (`Mar 2019 - Present` over an Engineer entry that ended in 2020 and a Lead entry that is current): the two endpoints just have to sit in two different entries of that employer, neither inside the other. Both endpoints in one entry, on a heading naming another role, is still a mismatch. A role heading's own date range does not get this allowance.
+
+One existing upstream test changes: "a heading with nested braces still has its employer and date checked" now also expects `date:May 2019`. The heading it plants (`Acme Analytics`) names no career-document entry, so its whole range is unsupported, not just the start.
 
 ## Apply and test
 
@@ -23,15 +28,15 @@ git apply resume-date-binding.patch
 bun test tools/
 ```
 
-The test file keeps the five tests from the first version of this patch and adds twenty-three. Against an unpatched `v1.3.0` validator, twelve of the twenty-eight fail (the swaps and the new separators). Against the first version of this patch, seventeen fail: the legitimate layouts listed above, and a second role heading after a bullet list that carries another employer's dates.
+The new test file has 33 tests: the five from the first version of this patch plus twenty-eight more. Against an unpatched `v1.3.0` validator, 18 of the 33 fail (the swaps, the new separators and the new layouts). Against the previous revision of this patch (the one jobhunter-framework carried until now), 6 fail: a role heading below a `\section` or above its employer heading, and the four "Present" bullets. With the patch, `bun test tools/` passes 190 of 190, including the changed upstream test above.
 
 ```diff
 diff --git a/tools/date-binding.test.ts b/tools/date-binding.test.ts
 new file mode 100644
-index 0000000..07d3b0e
+index 0000000..2fb9c8f
 --- /dev/null
 +++ b/tools/date-binding.test.ts
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,254 @@
 +import { expect, test } from "bun:test";
 +import { validate } from "./validate";
 +
@@ -202,14 +207,30 @@ index 0000000..07d3b0e
 +});
 +
 +test("a new section ends the employer a role heading inherits", () => {
-+  const body = [
++  const body = (title: string, range: string) => [
 +    "\\section{Experience}",
 +    heading("Alpha", "Engineer", "Mar 2019 - Aug 2020"),
 +    "\\section{Projects}",
-+    "\\headingIt{Engineer}{Sep 2020 - Jan 2022}",
++    `\\headingIt{${title}}{${range}}`,
 +  ];
-+  // Not under Alpha any more: Beta's Engineer entry holds these dates.
-+  expect(dates(career, ...body)).toEqual([]);
++  // Not under Alpha any more, and "Engineer" names two entries (Alpha's and Beta's),
++  // so nothing says whose dates these are.
++  expect(dates(career, ...body("Engineer", "Sep 2020 - Jan 2022"))).toEqual(["Sep 2020", "Jan 2022"]);
++  expect(dates(career, ...body("Engineer", "Mar 2019 - Aug 2020"))).toEqual(["Mar 2019", "Aug 2020"]);
++  // A title that names one entry is enough.
++  expect(dates(career, ...body("Lead", "Feb 2022 - Present"))).toEqual([]);
++  expect(dates(career, ...body("Lead", "Mar 2019 - Aug 2020"))).toEqual(["Mar 2019", "Aug 2020"]);
++});
++
++test("a role heading above its employer heading takes that employer", () => {
++  const above = (role: string, employer: string, range: string) =>
++    `\\section{Experience}\n\\headingIt{${role}}{${range}}\n\\headingBf{${employer}}{}`;
++  expect(run(career, above("Engineer", "Alpha", "Mar 2019 - Aug 2020"))).toEqual([]);
++  expect(run(career, above("Engineer", "Beta", "Sep 2020 - Jan 2022"))).toEqual([]);
++  // Beta's dates on Alpha's Engineer entry, in either order of the two headings.
++  expect(dates(career, above("Engineer", "Alpha", "Sep 2020 - Jan 2022"))).toEqual(["Sep 2020", "Jan 2022"]);
++  expect(dates(career, above("Engineer", "Beta", "Mar 2019 - Aug 2020"))).toEqual(["Mar 2019", "Aug 2020"]);
++  expect(dates(career, "\\section{Experience}\n\\headingIt{Engineer}{Sep 2020 - Jan 2022}\n\\headingBf{Alpha}{}")).toEqual(["Sep 2020", "Jan 2022"]);
 +});
 +
 +// ---- promotions, and what counts as "Present" --------------------------------
@@ -249,6 +270,17 @@ index 0000000..07d3b0e
 +});
 +
 +test.each([
++  "- Present findings to the board each quarter",
++  "- Present at conferences; Focus: current",
++  "Asked to present the results, and now the standard",
++  "- Presented the roadmap | Current practice",
++])("a bullet or sentence that merely starts with or contains Present or Current does not end a range (%#)", (line) => {
++  const ended = `## Work Experience\n\n### Engineer -- Alpha\n**Dates:** March 2019 - August 2020\n${line}\n`;
++  expect(dates(ended, heading("Alpha", "Engineer", "Mar 2019 - Present"))).toEqual(["Present"]);
++  expect(run(ended, heading("Alpha", "Engineer", "Mar 2019 - Aug 2020"))).toEqual([]);
++});
++
++test.each([
 +  "**Dates:** March 2019 - Present",
 +  "**Dates:** March 2019 through Current",
 +  "**Dates:** March 2019 until Current",
@@ -259,11 +291,24 @@ index 0000000..07d3b0e
 +  const mcd = `## Work Experience\n\n### Engineer -- Alpha\n${line}\n`;
 +  expect(run(mcd, heading("Alpha", "Engineer", "Mar 2019 - Present"))).toEqual([]);
 +});
+diff --git a/tools/validate.test.ts b/tools/validate.test.ts
+index 54ca75b..48f0b3a 100644
+--- a/tools/validate.test.ts
++++ b/tools/validate.test.ts
+@@ -149,7 +149,7 @@ describe("bypasses from the PR #2 review now fail", () => {
+ 
+   test("a heading with nested braces still has its employer and date checked", () => {
+     const tex = plant("\\headingBf{DataFlow Inc.}{August 2017 -- May 2019}", "\\headingBf{Acme {\\small\\textbf{Analytics}}}{August 2012 -- May 2019}");
+-    expect(validate(tex, mcd).findings.map((f) => `${f.kind}:${f.token}`)).toEqual(["heading:Acme Analytics", "date:August 2012"]);
++    expect(validate(tex, mcd).findings.map((f) => `${f.kind}:${f.token}`)).toEqual(["heading:Acme Analytics", "date:August 2012", "date:May 2019"]);
+   });
+ 
+   test("a client named in \\itemTitle", () => {
 diff --git a/tools/validate.ts b/tools/validate.ts
-index 61bba06..cf596bc 100644
+index 61bba06..cc17018 100644
 --- a/tools/validate.ts
 +++ b/tools/validate.ts
-@@ -377,19 +377,36 @@ function sentenceWords(text: string, index: number): Set<string> {
+@@ -377,19 +377,42 @@ function sentenceWords(text: string, index: number): Set<string> {
  interface Scope {
    start: number;
    end: number;
@@ -271,6 +316,10 @@ index 61bba06..cf596bc 100644
 +  // up to the next heading, bullet or table row, so sub-scopes are excluded.
 +  label: string;
 +  own: string;
++  // `text` and `own` again, with " ¶ " between source lines: whether Present ends a
++  // range depends on what is on its own line.
++  datedText: string;
++  datedOwn: string;
    text: string;
  }
  
@@ -293,6 +342,8 @@ index 61bba06..cf596bc 100644
 +      label: normalize(lines[start] ?? ""),
 +      own: normalize(lines.slice(start, own).join(" ")),
 +      text: normalize(lines.slice(start, end).join(" ")),
++      datedOwn: lines.slice(start, own).map(normalize).filter(Boolean).join(" ¶ "),
++      datedText: lines.slice(start, end).map(normalize).filter(Boolean).join(" ¶ "),
 +    };
 +  };
    const sections: Scope[] = [make(0, lines.length)];
@@ -303,7 +354,7 @@ index 61bba06..cf596bc 100644
      const h = line.match(/^(#{1,6})\s/);
      if (h) {
        let j = i + 1;
-@@ -405,7 +422,7 @@ function scopes(text: string): { sections: Scope[]; entries: Scope[] } {
+@@ -405,7 +428,7 @@ function scopes(text: string): { sections: Scope[]; entries: Scope[] } {
        entries.push(make(i, j));
      }
    });
@@ -312,7 +363,7 @@ index 61bba06..cf596bc 100644
  }
  
  // The scopes that contain `term` and hold no smaller scope that also does: a
-@@ -437,9 +454,8 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
+@@ -437,9 +460,8 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
    const all = `${cleaned}\n${extraCleaned}`;
    // A heading's parts must come from one MCD section; a certification's name,
    // issuer, and year from one bullet entry, so adjacent certs can't swap years.
@@ -323,7 +374,7 @@ index 61bba06..cf596bc 100644
    const numbers = collectNumbers(cleaned);
    // Each job-description number with the words of its sentence.
    const extraOccurrences = extraCleaned
-@@ -541,11 +557,74 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
+@@ -541,11 +563,92 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
      else if (!inOneScope(parts, sourceSections)) flag("heading", text, line);
    };
  
@@ -342,16 +393,34 @@ index 61bba06..cf596bc 100644
 +  // line), never for its other children, so a sibling role's dates stay out.
 +  const identityOf = (labels: string[]) => labels.flatMap((label) => headingParts(stripLatex(label))).map(term);
 +  const covers = (s: Scope, identity: string[]) => identity.every((p) => [s, ...ancestorsOf(s)].some((c) => containsTerm(c.label, p)));
-+  // "now" or "current" in running text ("is now the standard") does not make a
-+  // role open-ended: a Present alias counts only after a separator or a label.
++  // "now" or "current" in running text ("is now the standard", "- Present findings
++  // to the board", "Focus: current") does not make a role open-ended. A Present
++  // alias is the end of a range only when what comes before it is a date and a
++  // separator ("Mar 2019 - Present", "2019 through Current"), an end label
++  // ("**End:** Current"), or when it is the whole table cell ("| Present |").
++  const OPEN_END_BEFORE = [
++    /\d{4}\s*(?:[-:|]|\b(?:to|through|thru|until|till))\s*$/,
++    /\b(?:end|ended|until|through|thru|to|till)\b[\s*_]*:[\s*_]*$/,
++  ];
 +  const canonScope = (t: string) =>
-+    canonDates(t.replace(/\b(present|current|now|today)\b/g, (m, _w, at: number, s: string) =>
-+      /(?:[-:|]|\b(?:to|through|thru|until|till))\s*$/.test(s.slice(0, at)) ? "present" : `x${m}`));
-+  const dateTexts = (labels: string[]) => {
++    canonDates(t.replace(/\b(present|current|now|today)\b/g, (m, _w, at: number, s: string) => {
++      const before = s.slice(s.lastIndexOf("¶", at) + 1, at); // this source line only
++      const cell = /\|\s*$/.test(before) && /^\s*(?:\||$)/.test(s.slice(at + m.length));
++      return cell || OPEN_END_BEFORE.some((re) => re.test(before)) ? "present" : `x${m}`;
++    }));
++  // `unique`: a role heading with no employer to bind to is checked against its
++  // title alone, so the title has to name exactly one career-document entry;
++  // "Engineer" at two employers could take either one's dates.
++  const dateTexts = (labels: string[], unique = false) => {
 +    const identity = identityOf(labels);
 +    if (!identity.length) return [];
-+    const homes = dateScopes.filter((s) => identity.some((p) => containsTerm(s.label, p)) && covers(s, identity));
-+    return homes.flatMap((h) => [h.text, ...ancestorsOf(h).map((a) => a.own)].map((t) => normalize(canonScope(t))));
++    let homes = dateScopes.filter((s) => identity.some((p) => containsTerm(s.label, p)) && covers(s, identity));
++    if (unique) {
++      const outer = homes.filter((h) => !homes.some((o) => o !== h && o.start <= h.start && o.end >= h.end));
++      if (outer.length !== 1) return [];
++      homes = outer;
++    }
++    return homes.flatMap((h) => [h.datedText, ...ancestorsOf(h).map((a) => a.datedOwn)].map((t) => normalize(canonScope(t))));
 +  };
 +  // A tenure on an employer heading may run from one role's start to another
 +  // role's end ("Mar 2019 - Present" over an Engineer entry that ends in 2020
@@ -363,7 +432,7 @@ index 61bba06..cf596bc 100644
 +    if (!identity.length || wanted.length !== 2) return false;
 +    const entries = dateScopes
 +      .filter((s) => covers(s, identity))
-+      .map((s) => ({ s, own: normalize(canonScope(s.own)) }));
++      .map((s) => ({ s, own: normalize(canonScope(s.datedOwn)) }));
 +    const holding = (part: string) => entries.filter((e) => endpointsInOrder(e.own, [part]));
 +    const inside = (a: Scope, b: Scope) => b.start <= a.start && b.end >= a.end;
 +    return holding(wanted[0]).some((a) => holding(wanted[1]).some((b) => a.s !== b.s && !inside(a.s, b.s) && !inside(b.s, a.s)));
@@ -387,13 +456,13 @@ index 61bba06..cf596bc 100644
 +  // `labels` name the entry the date belongs to; `fallback` is used when no
 +  // career-doc entry carries all of them (the role is only mentioned in a body
 +  // line, say), so the employer alone has to hold the dates.
-+  const checkDate = (raw: string, labels: string[], fallback: string[], tenure: boolean, line: number) => {
++  const checkDate = (raw: string, labels: string[], fallback: string[], tenure: boolean, unbound: boolean, line: number) => {
 +    const text = stripLatex(raw);
 +    const parts = text.replace(/[‒-―]/g, "-").split(DATE_SEPARATOR).map((s) => s.trim()).filter(Boolean);
 +    checked.dates += parts.length;
 +    if (!parts.length) return;
 +    const wanted = parts.map((part) => normalize(canonDates(part)));
-+    let texts = dateTexts(labels);
++    let texts = dateTexts(labels, unbound);
 +    if (!texts.length) texts = dateTexts(fallback);
 +    if (texts.some((t) => endpointsInOrder(t, wanted))) return;
 +    if (tenure && spansEntries(fallback, wanted)) return;
@@ -402,7 +471,7 @@ index 61bba06..cf596bc 100644
    };
  
    const checkCert = (cert: string, line: number) => {
-@@ -584,10 +663,30 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
+@@ -584,10 +687,40 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
    }
  
    // Employers, titles, degrees, and their dates, in any spacing or nesting.
@@ -421,6 +490,7 @@ index 61bba06..cf596bc 100644
 -    if (stripLatex(h.args[1])) checkDate(h.args[1], at(h.at));
 +    let labels = [h.args[0]];
 +    let fallback: string[] = [];
++    let unbound = false;
 +    if (h.command === "headingBf") {
 +      employer = { label: h.args[0], end: h.end };
 +      fallback = [h.args[0]];
@@ -428,11 +498,20 @@ index 61bba06..cf596bc 100644
 +      if (next?.command === "headingIt" && !body.slice(h.end, next.at).trim()) {
 +        labels = [h.args[0], next.args[0]];
 +      }
-+    } else if (h.command === "headingIt" && employer && !sectionStarts.some((s) => s > employer!.end && s < h.at)) {
-+      labels = [h.args[0], employer.label];
-+      fallback = [employer.label];
++    } else if (h.command === "headingIt") {
++      const next = headings[i + 1];
++      if (next?.command === "headingBf" && !body.slice(h.end, next.at).trim()) {
++        // Title-first layout: the role heading sits directly above its employer heading.
++        labels = [h.args[0], next.args[0]];
++        fallback = [next.args[0]];
++      } else if (employer && !sectionStarts.some((s) => s > employer!.end && s < h.at)) {
++        labels = [h.args[0], employer.label];
++        fallback = [employer.label];
++      } else {
++        unbound = true;
++      }
 +    }
-+    if (stripLatex(h.args[1])) checkDate(h.args[1], labels, fallback, h.command === "headingBf", at(h.at));
++    if (stripLatex(h.args[1])) checkDate(h.args[1], labels, fallback, h.command === "headingBf", unbound, at(h.at));
      blank(h.at, h.end);
    }
    // Client and sub-project titles inside a role are employer-class claims.
