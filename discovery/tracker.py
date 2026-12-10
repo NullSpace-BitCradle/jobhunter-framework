@@ -160,10 +160,26 @@ _SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
 _STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
 
 
+# Characters str.splitlines() treats as line breaks; a cell must contain none.
+_LINE_BREAKS_RE = re.compile(r"\s*[\r\n\v\f\x1c\x1d\x1e\x85  ]+\s*")
+
+
+def flatten(text: str) -> str:
+    return _LINE_BREAKS_RE.sub(" ", text or "").strip()
+
+
+def split_lines(text: str) -> list[str]:
+    """Split on `\\n` only (dropping a trailing `\\r`). str.splitlines() would
+    also break on U+2028, U+0085 and form feeds inside a cell."""
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def escape_cell(value: object) -> str:
-    """Make a value safe for one markdown table cell: escape `|`, flatten newlines."""
-    text = "" if value is None else str(value)
-    text = re.sub(r"\s*[\r\n]+\s*", " ", text).strip()
+    """Make a value safe for one markdown table cell: escape `|`, flatten line breaks."""
+    text = flatten("" if value is None else str(value))
     # Escape every pipe not already escaped.
     return re.sub(r"(?<!\\)\|", r"\\|", text)
 
@@ -284,7 +300,6 @@ def _parse_lines(lines: list[str]) -> list[TrackerRow]:
     rows: list[TrackerRow] = []
     section: str | None = None
     header: dict[str, int] | None = None
-    in_table = False
     i = 0
     n = len(lines)
     while i < n:
@@ -292,23 +307,19 @@ def _parse_lines(lines: list[str]) -> list[TrackerRow]:
         m = _SECTION_RE.match(line)
         if m:
             section = m.group(1).strip()
-            in_table = False
             header = None
             i += 1
             continue
         if not line.lstrip().startswith("|"):
-            in_table = False
-            header = None
+            # A blank line or stray text inside a section does not end the
+            # table: rows after it still belong to the same header, as the old
+            # per-line loaders treated them. Only a heading or a new table does.
             i += 1
             continue
-        if not in_table:
+        if i + 1 < n and is_separator(lines[i + 1]) and not is_separator(line):
             # A table starts with a header line followed by a separator line.
-            if i + 1 < n and is_separator(lines[i + 1]):
-                header = _header_map(split_row(line))
-                in_table = True
-                i += 2
-                continue
-            i += 1
+            header = _header_map(split_row(line))
+            i += 2
             continue
         if header is None or is_separator(line):
             i += 1
@@ -346,7 +357,7 @@ def iter_tracker_rows(source: Path | str | None) -> Iterator[TrackerRow]:
         text = source.read_text(encoding="utf-8")
     else:
         text = source
-    yield from _parse_lines(text.splitlines())
+    yield from _parse_lines(split_lines(text))
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +440,25 @@ def generated_file_paths(files_cell: str, output_dir: Path) -> list[Path]:
     for label in GENERATED_LABELS:
         links.extend(link_paths(files_cell, label, output_dir))
     return with_companions(links)
+
+
+def path_key(p: Path) -> str:
+    """Comparable key for a file path (resolved, case-folded on Windows)."""
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    return os.path.normcase(str(p))
+
+
+def paths_linked_by(rows: Iterable["TrackerRow"], output_dir: Path, exclude_id: str | None = None) -> set[str]:
+    """path_key()s of every resume/cover file (with companions) the rows link."""
+    keys: set[str] = set()
+    for r in rows:
+        if exclude_id is not None and r.id == exclude_id:
+            continue
+        keys.update(path_key(p) for p in generated_file_paths(r.files, output_dir))
+    return keys
 
 
 def check_contained(path: Path, output_dir: Path) -> str | None:
@@ -575,7 +605,7 @@ class TrackerDoc:
 
     def __init__(self, path: Path, text: str):
         self.path = path
-        self.lines = text.splitlines()
+        self.lines = split_lines(text)
 
     @classmethod
     def load(cls, path: Path, *, create: bool = False) -> "TrackerDoc":
@@ -658,11 +688,15 @@ class TrackerDoc:
         )
 
     def save(self) -> None:
-        from fsutil import atomic_write_text, keep_backup
+        """Write atomically, keeping the previous version as `<name>.bak`."""
+        from fsutil import atomic_write_text
         self.refresh_stats_line()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
-            keep_backup(self.path)
+            try:
+                shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+            except OSError as e:
+                log.warning("could not back up %s: %s", self.path, e)
         atomic_write_text(self.path, self.text())
 
 
@@ -741,14 +775,26 @@ def transition(
     values["status"] = new
     values["last update"] = today
     if note:
-        clean = re.sub(r"\s*[\r\n]+\s*", " ", note).strip()
+        clean = flatten(note)
         values["notes"] = f"{values['notes']} {clean}".strip() if values["notes"] else clean
 
     result = TransitionResult(row, old, new, old_section, new_section, dry_run=dry_run)
     files_cell = values["files"]
+    # Files another row still links (a re-application reuses the same file
+    # names) are never moved or deleted on this row's behalf.
+    shared = paths_linked_by(doc.rows(), output_dir, exclude_id=row.id)
+
+    def is_shared(p: Path) -> bool:
+        if path_key(p) in shared:
+            log.warning("not touching %s: another tracker row links it", p)
+            result.files.append(("shared", str(p)))
+            return True
+        return False
 
     if not keep_files and new_section == "Declined":
         for p in generated_file_paths(files_cell, output_dir):
+            if is_shared(p):
+                continue
             outcome = safe_delete(p, output_dir, dry_run=dry_run)
             if outcome != "missing":
                 result.files.append((outcome, str(p)))
@@ -763,6 +809,8 @@ def transition(
             linked = link_paths(f"[{label}]({target})", label, output_dir)
             link_dest: Path | None = None
             for p in with_companions(linked):
+                if is_shared(p):
+                    continue
                 outcome, dest = safe_move(p, applied_dir, output_dir, dry_run=dry_run)
                 if outcome != "missing":
                     result.files.append((outcome, str(p)))
@@ -862,10 +910,24 @@ def dup_check(rows: list[TrackerRow], url: str, company: str, role: str) -> list
     return out
 
 
-def _domain_of(address: str) -> str:
-    m = re.search(r"<([^>]+)>", address or "")
-    addr = (m.group(1) if m else address or "").strip().lower()
-    return addr.rsplit("@", 1)[1].strip(" .>") if "@" in addr else ""
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+
+
+def _domain_of(header: str) -> str:
+    """Domain of the one real address in a From header, or '' if there is not
+    exactly one plain address. Display names and comments are ignored, so
+    `"Acme <hr@acme.com>" <x@evil.example>` yields `evil.example`."""
+    from email.utils import getaddresses
+    addrs = [a for _, a in getaddresses([header or ""]) if a]
+    if len(addrs) != 1 or addrs[0].count("@") != 1:
+        return ""
+    domain = addrs[0].rsplit("@", 1)[1].strip().lower().rstrip(".")
+    return domain if _DOMAIN_RE.match(domain) else ""
+
+
+def _words(text: str) -> str:
+    """Lowercase, punctuation to spaces, collapsed: for word-boundary matching."""
+    return " " + re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip() + " "
 
 
 def _domain_matches(domain: str, base: str) -> bool:
@@ -909,9 +971,14 @@ def match_sender(rows: list[TrackerRow], sender: str, subject: str = "") -> tupl
     if not domain or domain in FREE_MAIL_DOMAINS:
         return "none", []
     if any(_domain_matches(domain, base) for base in ATS_SENDER_DOMAINS):
-        subj = _compact(subject)
-        hits = [r for r in rows if r.company and len(_compact(r.company)) >= 3
-                and _compact(normalize_company(r.company) or r.company) in subj]
+        subj = _words(subject)
+        hits = []
+        for r in rows:
+            # Whole-word match of the full or suffix-stripped name ("Box" is
+            # not in "inbox"); each candidate must itself be 3+ characters.
+            names = {_words(r.company).strip(), _words(normalize_company(r.company)).strip()}
+            if any(len(n) >= 3 and f" {n} " in subj for n in names):
+                hits.append(r)
         return ("ats", hits) if hits else ("none", [])
     # Only the registrable label counts: `acme.com.evil.example` is evil's.
     site = _registrable(domain)
@@ -990,6 +1057,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Company and role names carry non-ASCII text; a cp1252 console must not
+    # crash the report after the tracker has already been written.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # not a TextIOWrapper (e.g. a test capture)
+            pass
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
     args = build_parser().parse_args(argv)
     paths = resolve_paths(args.config)
@@ -1051,13 +1125,16 @@ def main(argv: list[str] | None = None) -> int:
                       f"{res.old_status} -> {res.new_status}{moved}")
                 for outcome, p in res.files:
                     print(f"  {outcome}\t{p}")
-            refused = [p for o, p in res.files if o in ("refused", "error", "exists")]
+            refused = [p for o, p in res.files if o in ("refused", "error", "exists", "shared")]
             if refused:
-                print(f"WARNING: {len(refused)} file operation(s) refused or failed; see log above",
+                print(f"WARNING: {len(refused)} file(s) left in place (refused, shared or failed); see above",
                       file=sys.stderr)
             return 0
     except TrackerError as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # any crash is exit 2, never dup-check's "found" (1)
+        print(f"ERROR: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     return 2  # pragma: no cover
 

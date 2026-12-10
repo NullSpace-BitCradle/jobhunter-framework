@@ -35,7 +35,7 @@ import tracker
 from tracker import (
     COLUMNS, SECTIONS, SECTION_FOR_STATUS, TrackerRow,
     canonical_status, format_row, generated_file_paths, iter_tracker_rows,
-    safe_delete, template_sections, to_tilde,
+    path_key, paths_linked_by, safe_delete, template_sections, to_tilde,
 )
 
 log = logging.getLogger("migrate_tracker")
@@ -138,11 +138,18 @@ def plan(app_file: Path, jobs_dir: Path, output_dir: Path) -> tuple[str, list[Pa
     if jd_missing:
         print(f"  ({jd_missing} row(s) have no matching JD file; leaving Files unchanged)")
 
+    # Files a non-Declined row still links (same file names reused by a
+    # re-application) are kept.
+    kept_rows = [r for s in SECTIONS if s != "Declined" for r, _ in by_section[s]]
+    shared = paths_linked_by(kept_rows, output_dir)
     to_delete: list[Path] = []
     seen: set[str] = set()
     for r, _ in by_section["Declined"]:
         for p in generated_file_paths(r.files, output_dir):
-            key = str(p).lower()
+            key = path_key(p)
+            if key in shared:
+                log.warning("not deleting %s: a row outside Declined links it", p)
+                continue
             if key not in seen:
                 seen.add(key)
                 to_delete.append(p)
@@ -200,7 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY RUN - no changes written. Re-run with --apply to commit.")
         return 0
 
-    backup = app_file.with_suffix(".md.bak")
+    # Distinct from the `<name>.bak` that every tracker.py write refreshes, so
+    # the first CLI write after a migration doesn't overwrite this copy.
+    backup = app_file.with_name(app_file.name + ".pre-migrate.bak")
     backup.write_text(text, encoding="utf-8")
     app_file.write_text(new_text, encoding="utf-8")
     print(f"Wrote {app_file} (backup at {backup})")

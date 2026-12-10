@@ -144,6 +144,17 @@ class TestParser:
         moved = list(iter_tracker_rows(text.replace("| queued |", "| applied |", 1)))
         assert moved[0].id == rows[0].id
 
+    def test_blank_line_or_text_between_rows_keeps_the_table(self):
+        text = "\n".join([HEADER, SEP, _row(company="A"), "", "stray note", _row(company="B")])
+        assert [r.company for r in iter_tracker_rows(text)] == ["A", "B"]
+
+    def test_unicode_line_separators_stay_inside_the_cell(self):
+        text = "\n".join([HEADER, SEP, _row(company="A", notes="one two\x85three\x0cfour"),
+                          _row(company="B")])
+        rows = list(iter_tracker_rows(text))
+        assert [r.company for r in rows] == ["A", "B"]
+        assert escape_cell("one two\x85three") == "one two three"
+
     def test_missing_file_yields_nothing(self, tmp_path):
         assert list(iter_tracker_rows(tmp_path / "missing.md")) == []
         assert list(iter_tracker_rows(None)) == []
@@ -268,6 +279,45 @@ class TestCli:
         assert after.files == f"[jd]({jd})"
         assert after.notes.endswith("Declined via /decline: closed.")
 
+    def test_files_linked_by_another_row_are_never_touched(self, env, capsys):
+        """A re-application reuses the file names; declining one row must not
+        delete the files the other row still links."""
+        out = env["out"]
+        f = _touch(out / "Resume-A.pdf")
+        files = f"[resume]({f})"
+        env["app"].write_text(_sectioned({
+            "Queued": [_row(date="2026-05-01", files=files)],
+            "In Process": [_row(date="2026-04-01", status="applied", files=files)],
+        }), encoding="utf-8")
+        queued = next(r for r in iter_tracker_rows(env["app"]) if r.section == "Queued")
+        assert _cli(env, "transition", queued.id, "withdrew") == 0
+        assert f.exists()
+        assert "shared" in capsys.readouterr().out
+        # The shared file is also not moved to applied/ for the other row's sibling.
+        env["app"].write_text(_sectioned({
+            "Queued": [_row(date="2026-05-01", files=files), _row(date="2026-05-02", files=files)],
+        }), encoding="utf-8")
+        first = list(iter_tracker_rows(env["app"]))[0]
+        assert _cli(env, "transition", first.id, "applied") == 0
+        assert f.exists() and not (out / "applied" / "Resume-A.pdf").exists()
+
+    def test_write_keeps_a_backup(self, env):
+        env["app"].write_text(_sectioned({"Queued": [_row()]}), encoding="utf-8")
+        before = env["app"].read_text(encoding="utf-8")
+        [row] = list(iter_tracker_rows(env["app"]))
+        assert _cli(env, "transition", row.id, "applied", "--keep-files") == 0
+        assert (env["tmp"] / "applications.md.bak").read_text(encoding="utf-8") == before
+
+    def test_unexpected_error_is_exit_2_not_duplicate(self, env):
+        env["app"].mkdir()  # a directory where the tracker file should be
+        assert _cli(env, "dup-check", "https://x.example/1", "A", "B") == 2
+
+    def test_non_ascii_names_roundtrip(self, env, capsys):
+        assert _cli(env, "add", "--company", "Łódź Labs", "--role", "Ingénieur 🔐", "--url", "u") == 0
+        [row] = list(iter_tracker_rows(env["app"]))
+        assert (row.company, row.role) == ("Łódź Labs", "Ingénieur 🔐")
+        assert _cli(env, "transition", row.id, "applied") == 0
+
     def test_transition_dry_run_changes_nothing(self, env, capsys):
         f = _touch(env["out"] / "Resume-A.pdf")
         env["app"].write_text(_sectioned({"Queued": [_row(files=f"[resume]({f})")]}), encoding="utf-8")
@@ -363,6 +413,21 @@ class TestMatchSender:
         assert tracker.match_sender(self._rows(), "Acme Corp <hr@evil.example>", "Acme Corp") == ("none", [])
         assert tracker.match_sender(self._rows(), "hr@acme.com.evil.example") == ("none", [])
 
+    @pytest.mark.parametrize("header", [
+        '"Acme <hr@acme.com>" <x@evil.example>',   # address inside the display name
+        "x@evil.example (hr@acme.com)",            # address inside a comment
+        "hr@acme.com, x@evil.example",             # more than one address
+        "hr@acme.com@evil.example",                # malformed
+    ])
+    def test_display_name_and_comment_spoofing(self, header):
+        assert tracker.match_sender(self._rows(), header) == ("none", [])
+
+    def test_ats_subject_match_is_whole_word(self):
+        rows = list(iter_tracker_rows("\n".join([HEADER, SEP, _row(company="Box")])))
+        assert tracker.match_sender(rows, "no-reply@greenhouse.io", "Check your inbox") == ("none", [])
+        kind, hits = tracker.match_sender(rows, "no-reply@greenhouse.io", "Your application to Box")
+        assert kind == "ats" and len(hits) == 1
+
     def test_job_board_url_does_not_vouch_for_board_mail(self):
         assert tracker.match_sender(self._rows(), "jobs-noreply@linkedin.com", "Globex") == ("none", [])
 
@@ -405,7 +470,7 @@ class TestMigrate:
         assert migrate_tracker.main(self._args(env, *flags)) == 0
         assert env["app"].read_text(encoding="utf-8") == before
         assert all(p.exists() for p in inside + [outside, wrong_ext])
-        assert not env["app"].with_suffix(".md.bak").exists()
+        assert not list(env["tmp"].glob("applications.md*.bak"))
         out = capsys.readouterr().out
         assert "DRY RUN" in out and "refused" in out
 
@@ -428,6 +493,18 @@ class TestMigrate:
         assert "REFUSED delete" in caplog.text
         # Output starts from the template preamble.
         assert "## Status legend" in env["app"].read_text(encoding="utf-8")
+
+    def test_apply_keeps_files_linked_outside_declined_and_its_own_backup(self, env):
+        f = _touch(env["out"] / "Resume-S.pdf")
+        env["app"].write_text(
+            LEGACY_HEADER
+            + _row(company="Sco", status="applied", files=f"[resume]({f})") + "\n"
+            + _row(company="Sco", date="2026-05-01", status="withdrew", files=f"[resume]({f})") + "\n",
+            encoding="utf-8")
+        before = env["app"].read_text(encoding="utf-8")
+        assert migrate_tracker.main(self._args(env, "--apply")) == 0
+        assert f.exists()
+        assert (env["tmp"] / "applications.md.pre-migrate.bak").read_text(encoding="utf-8") == before
 
     def test_unknown_status_aborts_without_writing(self, env):
         env["app"].write_text(LEGACY_HEADER + _row(status="aplied") + "\n", encoding="utf-8")
