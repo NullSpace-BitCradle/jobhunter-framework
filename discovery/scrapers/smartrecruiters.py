@@ -41,9 +41,15 @@ def _has_role_section(job_ad: object) -> bool:
     if not isinstance(sections, dict):
         return False
     return any(
-        isinstance(sections.get(key), dict) and bool(sections[key].get("text"))
+        isinstance(sections.get(key), dict) and bool(_section_text(sections[key]))
         for key in _ROLE_SECTIONS
     )
+
+
+def _section_text(section: object) -> str:
+    """Visible text of one jobAd section ("" for markup-only, blank or non-string text)."""
+    text = section.get("text") if isinstance(section, dict) else None
+    return strip_html(text).strip() if isinstance(text, str) else ""
 
 
 def _description_from_job_ad(job_ad: dict) -> str:
@@ -51,12 +57,7 @@ def _description_from_job_ad(job_ad: dict) -> str:
     sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
     if not isinstance(sections, dict):
         return ""
-    parts = []
-    for key in _DESCRIPTION_SECTIONS:
-        section = sections.get(key)
-        text = section.get("text") if isinstance(section, dict) else ""
-        if text:
-            parts.append(strip_html(text))
+    parts = [text for key in _DESCRIPTION_SECTIONS if (text := _section_text(sections.get(key)))]
     return " ".join(parts)
 
 
@@ -222,7 +223,10 @@ class SmartRecruitersScraper(Scraper):
             logger.warning("%s: SmartRecruiters detail returned an unexpected shape", job.company)
             self._mark_retry(job, True)
             return False
-        description = _description_from_job_ad(detail.get("jobAd"))
+        job_ad = detail.get("jobAd")
+        # Boilerplate alone ("About Acme") is not the role text the filters
+        # read; treat it as a posting with no description, as the list parser does.
+        description = _description_from_job_ad(job_ad) if _has_role_section(job_ad) else ""
         if not description:
             self._mark_retry(job, False)
             return False
