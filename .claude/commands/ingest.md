@@ -41,7 +41,7 @@ Run checks 3a and 3b below on the submitted URL **before** its first WebFetch, a
 
 **ATS hosts.** Exactly these hostnames, compared as whole strings (so `jobs.lever.co.evil.com` and `evil.com/jobs.lever.co` never match): `boards.greenhouse.io`, `job-boards.greenhouse.io`, `jobs.lever.co`, `jobs.ashbyhq.com`, `jobs.smartrecruiters.com`, `apply.workable.com`.
 
-**3a. Check the URL itself.** It must be a public `https://` URL. Refuse anything else - no `http://`, no `file://`, no localhost, and no private, link-local, or metadata ranges (`127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `0.0.0.0/8`, `100.64.0.0/10`, `::1`, `::`, `fe80::/10`, `fc00::/7`, `::ffff:0:0/96`). Also refuse userinfo (`user@host` or `user:pass@host` anywhere before the host), non-canonical IPv4 forms (decimal like `2130706433`, hex like `0x7f000001`, octal segments, or short forms like `127.1`), and metadata hostnames (`metadata.google.internal`, anything ending in `.internal`, and wildcard-DNS hosts like `*.nip.io` / `*.sslip.io`). If a URL fails this check, tell the user why, drop it (or ask them to paste the JD body text instead), and move to the next one.
+**3a. Check the URL itself.** It must be a public `https://` URL. Refuse anything else - no `http://`, no `file://`, no localhost, and no private, link-local, or metadata ranges (`127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `0.0.0.0/8`, `100.64.0.0/10`, `::1`, `::`, `fe80::/10`, `fc00::/7`, and any IPv4-mapped address `::ffff:a.b.c.d` whose IPv4 part is in these ranges). Also refuse userinfo (`user@host` or `user:pass@host` anywhere before the host), non-canonical IPv4 forms (decimal like `2130706433`, hex like `0x7f000001`, octal segments, or short forms like `127.1`), and metadata hostnames (`metadata.google.internal`, anything ending in `.internal`, and wildcard-DNS hosts like `*.nip.io` / `*.sslip.io`). If a URL fails this check, tell the user why, drop it (or ask them to paste the JD body text instead), and move to the next one.
 
 **3b. Resolve the host.** The name checks in 3a cannot cover wildcard and loopback DNS names: `lvh.me` and `localtest.me` look like ordinary hosts and resolve to `127.0.0.1`. So before WebFetch, look up the host's A and AAAA records and refuse the URL if there are no answers or if **any** answer is in the 3a ranges. Take the host from the URL (no scheme, port, userinfo or brackets), lowercase it, and write it into the command only if it matches `^[A-Za-z0-9:.-]+$`; otherwise refuse the URL without running anything. Each Bash or PowerShell call is a fresh shell, so paste the function and the call in the same command.
 
@@ -50,7 +50,7 @@ Bash. It uses `getent ahosts` where that exists (Linux, WSL) and `nslookup` wher
 ```bash
 # dns_check HOST - exit 0 only if HOST resolves and every A/AAAA answer is public
 dns_check() {
-  local host="$1" addrs ip a b c d o
+  local host="$1" addrs ip a b c d o h
   [[ "$host" =~ ^[A-Za-z0-9:.-]+$ ]] || { echo "REFUSE: odd characters in host" >&2; return 1; }
   if [[ "$host" == *:* || "$host" =~ ^[0-9.]+$ ]]; then
     addrs="$host"                                   # IP literal: check it directly
@@ -58,21 +58,25 @@ dns_check() {
     addrs=$(getent ahosts "$host" | awk '{print $1}' | sort -u)
   else
     addrs=$( { nslookup -type=A "$host"; nslookup -type=AAAA "$host"; } 2>/dev/null | tr -d '\r' |
-      awk '/^Server:/{f=0} /^Name:/{f=1; next} /[ \t]has (AAAA )?address /{print $NF} f && /^Address/{sub(/^[^:]*:[ \t]*/, ""); print} f && /^[ \t]+[0-9a-fA-F]/{print $1}' |
+      awk '/^Server:/{f=0} /^Name:/{f=1; next} /[ \t]has (AAAA )?address /{print $NF} f && /^Address/{sub(/^[^:]*:[ \t]*/, ""); print} f && /^[ \t]+[0-9a-fA-F:]/{print $1}' |
       grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*$' | sort -u)
   fi
   [ -n "$addrs" ] || { echo "REFUSE $host: no A/AAAA answers" >&2; return 1; }
   for ip in $addrs; do
-    ip=$(printf '%s' "${ip%%\%*}" | tr 'A-F' 'a-f')
+    ip=$(printf '%s' "${ip%%\%*}" | tr 'A-F' 'a-f' | sed -E 's/^(0{1,4}:){5}ffff:/::ffff:/')
     case "$ip" in
       ::ffff:*.*) ip=${ip#::ffff:} ;;                                  # mapped v4: check the v4 part
+      ::ffff:*:*) h=${ip#::ffff:}                                      # mapped v4 in hex (::ffff:808:808)
+           [[ "$h" =~ ^[0-9a-f]{1,4}:[0-9a-f]{1,4}$ ]] || { echo "REFUSE $host: bad answer $ip" >&2; return 1; }
+           a=$((16#${h%%:*})); b=$((16#${h##*:}))
+           ip="$((a>>8)).$((a&255)).$((b>>8)).$((b&255))" ;;
       *:*) if [[ "$ip" =~ ^(0*[0-9a-f]{1,2})?: ]] || [[ "$ip" =~ ^fe[89ab][0-9a-f]: ]] || [[ "$ip" =~ ^f[cd][0-9a-f]{2}: ]]; then
              echo "REFUSE $host: $ip" >&2; return 1     # ::/8 (any spelling), fe80::/10, fc00::/7
            fi
            continue ;;
     esac
     IFS=. read -r a b c d <<< "$ip"
-    for o in "$a" "$b" "$c" "$d"; do [[ "$o" =~ ^[0-9]{1,3}$ ]] || { echo "REFUSE $host: bad answer $ip" >&2; return 1; }; done
+    for o in "$a" "$b" "$c" "$d"; do [[ "$o" =~ ^(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]] || { echo "REFUSE $host: bad answer $ip" >&2; return 1; }; done   # no leading zeros (octal), 0-255
     a=$((10#$a)); b=$((10#$b))
     if (( a==0 || a==10 || a==127 || (a==169 && b==254) || (a==172 && b>=16 && b<=31) || (a==192 && b==168) || (a==100 && b>=64 && b<=127) )); then
       echo "REFUSE $host: $ip" >&2; return 1
