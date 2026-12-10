@@ -25,22 +25,34 @@ CLI (run from discovery/, with the venv's python):
     python tracker.py find [QUERY] [--section S] [--status S] [--json]
     python tracker.py add --company C --role R --url U [--status queued] ...
     python tracker.py transition <id> <status> [--note TEXT] [--expect-status S]
-                                 [--expect-version V] [--dry-run]
+                                 [--expect-version V] [--expect-plan P] [--dry-run]
     python tracker.py dup-check <url> <company> <role> [--json]
     python tracker.py match-sender <from-address> [--subject TEXT] [--json]
 
+Tables follow GFM: outer pipes are optional on every line. A row with a
+leading `|` belongs to the tracker table above it even after a blank line; a
+row without one must follow its table directly. Every writer refuses while any
+line looks like an application row but is not read as one (scan_lines), so a
+row is never dropped or skipped unseen.
+
 Row ids are persisted in the row as a hidden `<!-- id:XXXXXXXX -->` marker at
-the end of the Notes cell (stripped from `notes` on read). `add` mints an id
-unique in the file; the first write to a legacy file stamps every unmarked row
-with the id it had when read, so ids never shift when rows move. `find --json`
-and `transition --dry-run --json` also print a `version` (a digest of the row's
-current content); `transition --expect-version` refuses if the row changed
-since it was reviewed. Two rows carrying the same id are refused as ambiguous.
+the end of the Notes cell (stripped from `notes` on read). An unmarked row's
+id is a digest of its section and every cell, so reordering rows by hand never
+moves an id to another row; the first write stamps every unmarked row with
+that id by inserting only the marker (every other byte of the row is kept).
+`add` mints an id unique in the file. Writes splice only the cells they change,
+so text they were not asked to change (quoted comments, cells under an
+unlabeled header) survives exactly. `find --json` and `transition --dry-run`
+print a `version` (a digest of the row's current content) and `transition
+--dry-run` a `plan` (a digest of the file operations it would perform);
+`--expect-version` and `--expect-plan` refuse if either changed since review.
+Two rows carrying the same id are refused as ambiguous.
 
 Writers (`add`, `transition`, migrate_tracker, update_tracker_stats) hold an
-exclusive `<tracker>.lock` file for the whole load-validate-fileops-save cycle,
-and a save refuses if the file changed on disk since it was read. A lock left
-by a dead process on this host (or older than LOCK_STALE_SECONDS) is broken.
+OS lock (msvcrt.locking / fcntl.flock) on the stable file `<tracker>.lock` for
+the whole load-validate-fileops-save cycle. The OS releases it when the holder
+exits, so no lock is ever stale; it is re-entrant for the owning thread only.
+A save also refuses if the file changed on disk since it was read.
 
 File side effects of `transition` follow the retention rule:
   * Queued -> In Process moves the resume and cover letter (.pdf/.tex/.txt) into
@@ -51,9 +63,13 @@ File side effects of `transition` follow the retention rule:
     [jd] link and the JD file are never touched.
 File operations are a transaction: deletes are first staged into
 `<output_dir>/.tracker-txn/<txn>/` (with a journal), moves are recorded there,
-the tracker is saved, and only then are staged files removed. A failed save
-puts every file back; an interrupted run is recovered (rolled back or
-finalized, by checking the tracker row) at the start of the next write.
+then the tracker is saved carrying a `<!-- tracker-txn: <txn> -->` line in the
+same atomic write, and only then are staged files removed. Whether that line
+reached the disk decides every recovery: present, the transaction is finished;
+absent, every file is put back. Recovery runs under the lock at the start of
+every write (migrate_tracker included), re-validates every journal path and
+file identity before touching it, and the write refuses while any transaction
+is left unsettled.
 Every move or delete is contained: the path is refused lexically if it is UNC,
 device or drive-relative or has `:` in any component, then resolved (symlinks,
 junctions and 8.3 aliases expand) and the resolved path must sit inside the
@@ -77,6 +93,7 @@ import secrets
 import shutil
 import stat
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -221,35 +238,67 @@ def escape_cell(value: object) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
+def _raw_cells(line: str) -> tuple[str, list[str], str]:
+    """Split a table line into (lead, parts, tail) so that
+    `lead + "|".join(parts) + tail == line` exactly.
+
+    `lead` is the leading whitespace plus the opening pipe, if any; `tail` is
+    the closing pipe plus trailing whitespace, if any; each part is one cell's
+    raw text between pipes. Outer pipes are optional (`a | b` is a row).
+    `\\|` and `\\\\` are escapes, never boundaries. Reading (split_row) and
+    line surgery (_splice) both use this, so they always agree on the cells.
+    """
+    body = line.lstrip()
+    lead = line[: len(line) - len(body)]
+    if body.startswith("|"):
+        lead += "|"
+        body = body[1:]
+    parts: list[str] = []
+    start = i = 0
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body) and body[i + 1] in "|\\":
+            i += 2
+            continue
+        if body[i] == "|":
+            parts.append(body[start:i])
+            start = i + 1
+        i += 1
+    rest = body[start:]
+    if parts and not rest.strip():
+        return lead, parts, "|" + rest
+    return lead, parts + [rest], ""
+
+
+def _unescape(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] in "|\\":
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
 def split_row(line: str) -> list[str]:
     """Split a markdown table line into unescaped, stripped cells.
 
     `\\|` is a literal pipe inside a cell, not a column boundary, and `\\\\` is
     a literal backslash. A backslash before anything else stays as written.
-    The outer pipes of `| a | b |` do not produce empty cells.
+    The outer pipes of `| a | b |` are optional and never produce empty cells.
     """
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    cells: list[str] = []
-    buf: list[str] = []
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if ch == "\\" and i + 1 < len(s) and s[i + 1] in "|\\":
-            buf.append(s[i + 1])
-            i += 2
-            continue
-        if ch == "|":
-            cells.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail or not line.rstrip().endswith("|"):
-        cells.append(tail)
-    return cells
+    lead, parts, tail = _raw_cells(line)
+    if not parts or (parts == [""] and not tail):
+        return []
+    return [_unescape(p).strip() for p in parts]
+
+
+def _has_pipe(line: str) -> bool:
+    """Whether a line has an unescaped pipe, i.e. could be a table line."""
+    lead, parts, tail = _raw_cells(line)
+    return lead.endswith("|") or bool(tail) or len(parts) > 1
 
 
 def is_separator(line: str) -> bool:
@@ -369,12 +418,20 @@ class TrackerRow:
     id: str = ""
     header: list[str] = field(default_factory=list)  # this table's lowercased column order
     persisted: bool = False      # id came from a stored marker, not derived
+    values: list[str] = field(default_factory=list)  # positional values, one per header column
+
+    def _content(self) -> str:
+        return "\x1f".join(f"{n}={v}" for n, v in zip(self.header, self.values))
 
     @property
     def version(self) -> str:
         """Digest of the row's current content: changes when any cell changes."""
-        body = "\x1f".join(f"{k}={v}" for k, v in sorted(self.cells.items()))
-        return hashlib.sha1(f"{self.id}\x1e{body}".encode("utf-8")).hexdigest()[:10]
+        return hashlib.sha1(f"{self.id}\x1e{self._content()}".encode("utf-8")).hexdigest()[:10]
+
+    @property
+    def unlabeled(self) -> list[tuple[int, str]]:
+        """(column index, value) of non-empty cells under an unlabeled header."""
+        return [(k, v) for k, (n, v) in enumerate(zip(self.header, self.values)) if not n and v]
 
     def get(self, column: str) -> str:
         return self.cells.get(column.lower(), "")
@@ -426,24 +483,25 @@ def _header_names(cells: list[str]) -> list[str] | None:
     return names if "status" in names and "url" in names else None
 
 
-def _header_map(cells: list[str]) -> dict[str, int] | None:
-    names = _header_names(cells)
-    if names is None:
-        return None
-    return {name: idx for idx, name in enumerate(names) if name}
+def _id_index(names: list[str]) -> int:
+    """Column that carries the id marker: Notes, else the last named column."""
+    named = [k for k, n in enumerate(names) if n]
+    notes = [k for k, n in enumerate(names) if n == "notes"]
+    return notes[-1] if notes else (named[-1] if named else len(names) - 1)
 
 
 def _assign_ids(rows: list[TrackerRow]) -> None:
-    """Persisted ids are kept. Unmarked rows get the identity digest, with a
-    `-N` suffix for the Nth unmarked row sharing it; an id a marker already
+    """Persisted ids are kept. An unmarked row's id is a digest of its section
+    and every cell, so it never depends on row order: reordering rows by hand
+    cannot make a reviewed id select a different row. Only rows identical in
+    every cell share a digest; they get `-2`, `-3`, ... An id a marker already
     claims is skipped, so stamping one row never renumbers the others."""
-    claimed = {r.id for r in rows if r.persisted}
-    taken = set(claimed)
+    taken = {r.id for r in rows if r.persisted}
     seen: dict[str, int] = {}
     for r in rows:
         if r.persisted:
             continue
-        base = row_id(r.identity())
+        base = row_id((r.section or "", r._content()))
         n = seen.get(base, 0) + 1
         cand = base if n == 1 else f"{base}-{n}"
         while cand in taken:
@@ -454,65 +512,108 @@ def _assign_ids(rows: list[TrackerRow]) -> None:
         r.id = cand
 
 
-def _parse_lines(lines: list[str]) -> list[TrackerRow]:
-    """Parse every tracker-table data row in `lines`.
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
-    A tracker table is a markdown table whose header row has both a Status and a
-    URL column; other tables (the preamble's routing table) are ignored. Rows
-    carry the `## Section` they sit under, or None when there is no heading
-    (minimal trackers used by tests and hand-made files).
+
+def _row_like(cells: list[str]) -> bool:
+    """Would a reader take this table line for an application row?"""
+    return len(cells) >= 5 or any(canonical_status(c) in ALL_STATUSES for c in cells)
+
+
+def _make_row(i: int, section: str | None, names: list[str], line: str, cells: list[str]) -> TrackerRow:
+    width = len(names)
+    if len(cells) > width:
+        # Legacy rows with unescaped pipes in the last column (Notes).
+        cells = cells[: width - 1] + [" | ".join(cells[width - 1:])]
+    values = cells + [""] * (width - len(cells))
+    k = _id_index(names)
+    m = _ID_MARKER_RE.search(values[k])
+    if m:
+        values[k] = values[k][: m.start()].strip()
+    named = {n: values[idx] for idx, n in enumerate(names) if n}
+    return TrackerRow(line_no=i, section=section, cells=named, raw=line, id=m.group(1) if m else "",
+                      header=list(names), persisted=bool(m), values=values)
+
+
+def scan_lines(lines: list[str]) -> tuple[list[TrackerRow], list[str]]:
+    """Parse every tracker row in `lines` and account for every table line.
+
+    A tracker table is a markdown table whose header has both a Status and a
+    URL column. A table whose header has neither is someone else's table (the
+    preamble's routing table): its lines yield no rows and are no problem. Rows
+    carry the `## Section` they sit under, or None when there is no heading.
+    Outer pipes are optional on the header, the separator and the rows. A row
+    that starts with `|` belongs to the table above it even after a blank line
+    or stray text (as hand-edited trackers have it); a row without the leading
+    pipe must follow the table directly, as in GFM.
+
+    Returns (rows, problems). A problem is a line that looks like an
+    application row (5+ cells, or a cell that is a status) but is not read as
+    one. Writers refuse while there are problems, so no row is ever dropped or
+    ignored without the user seeing it.
     """
     rows: list[TrackerRow] = []
+    problems: list[str] = []
     section: str | None = None
-    header: dict[str, int] | None = None
-    names: list[str] = []
-    i = 0
-    n = len(lines)
+    names: list[str] | None = None   # the current table's header, if a tracker table
+    in_table = False                  # a table header has been seen in this section
+    foreign = False                   # ...and it is not an applications table
+    contiguous = False                # the previous line belongs to a table
+    fence: str | None = None
+    i, n = 0, len(lines)
     while i < n:
         line = lines[i]
+        if fence:
+            if line.strip().startswith(fence):
+                fence = None
+            i += 1
+            continue
+        fm = _FENCE_RE.match(line)
+        if fm:
+            fence, contiguous = fm.group(1), False
+            i += 1
+            continue
         m = _SECTION_RE.match(line)
         if m:
-            section = m.group(1).strip()
-            header = None
+            section, names, in_table, foreign, contiguous = m.group(1).strip(), None, False, False, False
             i += 1
             continue
-        if not line.lstrip().startswith("|"):
-            # A blank line or stray text inside a section does not end the
-            # table: rows after it still belong to the same header, as the old
-            # per-line loaders treated them. Only a heading or a new table does.
+        if not _has_pipe(line) or STATS_LINE_RE.match(line):
+            contiguous = False
             i += 1
             continue
-        if i + 1 < n and is_separator(lines[i + 1]) and not is_separator(line):
+        if is_separator(line):
+            i += 1
+            continue
+        if i + 1 < n and is_separator(lines[i + 1]):
             # A table starts with a header line followed by a separator line.
-            header = _header_map(split_row(line))
-            names = _header_names(split_row(line)) or []
+            head = split_row(line)
+            names = _header_names(head)
+            foreign = names is None and not {"status", "url"} & {c.lower() for c in head}
+            in_table = contiguous = True
             i += 2
-            continue
-        if header is None or is_separator(line):
-            i += 1
             continue
         cells = split_row(line)
         if not any(cells):
             i += 1
             continue
-        width = max(header.values()) + 1
-        if len(cells) > width:
-            # Legacy rows with unescaped pipes in the last column (Notes).
-            cells = cells[: width - 1] + [" | ".join(cells[width - 1:])]
-        values = {name: (cells[idx] if idx < len(cells) else "") for name, idx in header.items()}
-        marker = None
-        named = [n for n in names if n]
-        id_col = "notes" if "notes" in header else (named[-1] if named else None)
-        m = _ID_MARKER_RE.search(values.get(id_col, "")) if id_col else None
-        if m:
-            marker = m.group(1)
-            values[id_col] = values[id_col][: m.start()].strip()
-        rows.append(TrackerRow(line_no=i, section=section, cells=values, raw=line,
-                               id=marker or "", header=list(names), persisted=bool(marker)))
+        belongs = in_table and (contiguous or line.lstrip().startswith("|"))
+        if belongs and names is not None:
+            rows.append(_make_row(i, section, names, line, cells))
+            contiguous = True
+        elif belongs and foreign and contiguous:
+            pass  # a line of someone else's table
+        elif _row_like(cells):
+            problems.append(f"line {i + 1}: a row the tracker cannot read (no tracker table header "
+                            f"above it, or cut off from its table by a blank line without a "
+                            f"leading `|`): {line.strip()[:120]}")
         i += 1
-
     _assign_ids(rows)
-    return rows
+    return rows, problems
+
+
+def _parse_lines(lines: list[str]) -> list[TrackerRow]:
+    return scan_lines(lines)[0]
 
 
 def iter_tracker_rows(source: Path | str | None) -> Iterator[TrackerRow]:
@@ -730,8 +831,8 @@ def _rename_noclobber(src: Path, dst: Path) -> None:
 
 def safe_delete(path: Path, output_dir: Path, *, dry_run: bool = False) -> str:
     """Delete one generated file if containment allows. Returns an outcome tag:
-    'deleted', 'would-delete', 'missing', 'refused', or 'error'. Used by
-    migrate_tracker after its tracker write; transition() stages instead."""
+    'deleted', 'would-delete', 'missing', 'refused', or 'error'. Tracker
+    writes never call this: they stage deletes through FileTxn."""
     resolved, reason = resolve_contained(path, output_dir)
     if reason:
         log.warning("REFUSED delete %s: %s", path, reason)
@@ -749,38 +850,6 @@ def safe_delete(path: Path, output_dir: Path, *, dry_run: bool = False) -> str:
         return "error"
 
 
-def safe_move(path: Path, dest_dir: Path, output_dir: Path, *, dry_run: bool = False) -> tuple[str, Path | None]:
-    """Move one generated file into dest_dir (itself inside output_dir).
-
-    Returns (outcome, destination). Outcomes: 'moved', 'would-move', 'missing',
-    'already', 'exists' (destination taken; source left alone), 'refused', 'error'.
-    """
-    src, reason = resolve_contained(path, output_dir)
-    dest = None
-    if not reason:
-        dest, reason = resolve_contained(dest_dir / path.name, output_dir)
-    if reason:
-        log.warning("REFUSED move %s: %s", path, reason)
-        return "refused", None
-    assert src is not None and dest is not None
-    if src.parent == dest.parent:
-        return "already", src
-    if not src.exists():
-        return "missing", None
-    if os.path.lexists(dest):
-        log.warning("not moving %s: %s already exists", path, dest)
-        return "exists", None
-    if dry_run:
-        return "would-move", dest
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _rename_noclobber(src, dest)
-        return "moved", dest
-    except OSError as e:
-        log.warning("could not move %s: %s", path, e)
-        return "error", None
-
-
 def to_tilde(p: Path) -> str:
     """Render a path with `~` for the home dir, forward slashes for portability."""
     try:
@@ -788,13 +857,6 @@ def to_tilde(p: Path) -> str:
         return "~/" + rel.as_posix()
     except (ValueError, OSError):
         return p.as_posix()
-
-
-def files_without_generated(files_cell: str) -> str:
-    links = parse_links(files_cell)
-    if not links:
-        return files_cell
-    return build_files_cell([lk for lk in links if lk.label not in GENERATED_LABELS])
 
 
 # ---------------------------------------------------------------------------
@@ -805,46 +867,88 @@ TXN_DIRNAME = ".tracker-txn"
 JOURNAL_NAME = "journal.json"
 
 
-class FileTxn:
-    """Reversible file operations around one tracker save.
+def file_identity(path: Path) -> list[int]:
+    """(inode / file index, size, mtime) of a file, not following links."""
+    st = os.lstat(path)
+    return [st.st_ino, st.st_size, st.st_mtime_ns]
 
-    `delete` ops move the file into `<output_dir>/.tracker-txn/<txn>/` (same
-    volume, a rename); `move` ops rename the file to its destination. The
-    journal is written before the first rename and records what a committed
-    save looks like (row id, status, Files cell), so an interrupted run can be
-    finalized or rolled back by recover_pending().
+
+def _txn_base_refusal(output_dir: Path) -> str | None:
+    """Why `<output_dir>/.tracker-txn` must not be used (a link, or outside
+    output_dir), or None."""
+    base = output_dir / TXN_DIRNAME
+    try:
+        if _is_link_or_reparse(os.lstat(base)):
+            return f"{base} is a symlink or reparse point"
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"cannot stat {base}: {e}"
+    try:
+        if base.resolve().parent != output_dir.resolve():
+            return f"{base} resolves outside output_dir"
+    except OSError as e:
+        return f"cannot resolve {base}: {e}"
+    return None
+
+
+class FileTxn:
+    """Reversible file operations committed together with one tracker save.
+
+    `delete` ops rename the file into `<output_dir>/.tracker-txn/<id>/` (same
+    volume); `move` ops rename it to its destination. The journal is written
+    before the first rename. The commit is the tracker save itself: it carries
+    a `<!-- tracker-txn: <id> -->` line (with_commit_marker) in the same atomic
+    write as the row change. reconcile() reads the tracker on disk and rolls
+    forward (removes staged deletes) when the marker names this transaction,
+    and rolls back (puts every file back) when it does not. Every path in a
+    journal is re-validated before it is touched, and every file's identity
+    (inode, size, mtime) is checked against the one planned.
     """
 
-    def __init__(self, output_dir: Path, *, tracker_path: Path, row_id: str,
-                 new_status: str, new_files: str, txn_dir: Path | None = None,
+    def __init__(self, output_dir: Path, tracker_path: Path, *, txn_id: str | None = None,
                  ops: list[dict] | None = None):
         self.output_dir = output_dir
-        self.dir = txn_dir or (output_dir / TXN_DIRNAME / f"{int(time.time())}-{secrets.token_hex(4)}")
         self.tracker_path = tracker_path
-        self.row_id = row_id
-        self.new_status = new_status
-        self.new_files = new_files
+        self.id = txn_id or f"{int(time.time())}-{secrets.token_hex(4)}"
+        self.dir = output_dir / TXN_DIRNAME / self.id
         self.ops: list[dict] = ops or []
 
     # -- planning ----------------------------------------------------------
+    def _planned(self, src: Path) -> bool:
+        return any(path_key(Path(op["src"])) == path_key(src) for op in self.ops)
+
     def add_delete(self, src: Path) -> None:
-        staged = self.dir / f"{len(self.ops)}-{src.name}"
-        self.ops.append({"kind": "delete", "src": str(src), "dst": str(staged)})
+        """Plan a delete of `src` (already resolved and contained)."""
+        if not self._planned(src):
+            self.ops.append({"kind": "delete", "src": str(src),
+                             "dst": str(self.dir / f"{len(self.ops)}-{src.name}"),
+                             "ident": file_identity(src)})
 
     def add_move(self, src: Path, dst: Path) -> None:
-        self.ops.append({"kind": "move", "src": str(src), "dst": str(dst)})
+        if not self._planned(src):
+            self.ops.append({"kind": "move", "src": str(src), "dst": str(dst),
+                             "ident": file_identity(src)})
+
+    def plan_key(self) -> list:
+        """What a reviewer approved: each op's kind, source, destination (for
+        moves) and file identity. Staging names (random) are left out."""
+        return sorted([op["kind"], os.path.normcase(op["src"]),
+                       os.path.normcase(op["dst"]) if op["kind"] == "move" else "", op["ident"]]
+                      for op in self.ops)
 
     # -- journal -----------------------------------------------------------
-    def _journal(self) -> dict:
-        return {"tracker": str(self.tracker_path), "row_id": self.row_id,
-                "new_status": self.new_status, "new_files": self.new_files, "ops": self.ops}
-
     @classmethod
     def load(cls, txn_dir: Path, output_dir: Path) -> "FileTxn":
         data = json.loads((txn_dir / JOURNAL_NAME).read_text(encoding="utf-8"))
-        return cls(output_dir, tracker_path=Path(data["tracker"]), row_id=data["row_id"],
-                   new_status=data["new_status"], new_files=data["new_files"],
-                   txn_dir=txn_dir, ops=list(data["ops"]))
+        if data["txn"] != txn_dir.name:
+            raise ValueError(f"journal names transaction {data['txn']!r}, not {txn_dir.name!r}")
+        ops = list(data["ops"])
+        for op in ops:
+            if op["kind"] not in ("delete", "move") or not isinstance(op["ident"], list):
+                raise ValueError(f"bad op {op!r}")
+            str(op["src"]), str(op["dst"])
+        return cls(output_dir, Path(data["tracker"]), txn_id=data["txn"], ops=ops)
 
     def _cleanup(self) -> None:
         try:
@@ -857,277 +961,296 @@ class FileTxn:
             except OSError:
                 pass
 
+    # -- validation --------------------------------------------------------
+    def _staged_ok(self, staged: Path) -> bool:
+        """A staged delete sits directly in this transaction's directory."""
+        try:
+            return path_key(staged.resolve().parent) == path_key(self.dir)
+        except OSError:
+            return False
+
+    def _check_end(self, path: Path, op: dict, *, staged: bool, must_exist: bool) -> str | None:
+        """Re-validate one end of an op before acting on it. Journal paths
+        are never trusted: a journal can be edited, and a directory swapped."""
+        if staged:
+            if not self._staged_ok(path):
+                return "staged file is not inside its transaction directory"
+        else:
+            now, reason = resolve_contained(path, self.output_dir)
+            if reason or os.path.normcase(str(now)) != os.path.normcase(str(path)):
+                return reason or "path now resolves elsewhere"
+        if must_exist:
+            try:
+                st = os.lstat(path)
+            except OSError as e:
+                return f"cannot stat: {e}"
+            if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+                return "not a regular file"
+            if path.suffix.lower() not in ALLOWED_FILE_EXTENSIONS:
+                return "extension not allowed"
+            if [st.st_ino, st.st_size, st.st_mtime_ns] != op["ident"]:
+                return "file changed since it was planned"
+        return None
+
     # -- execution ---------------------------------------------------------
     def execute(self) -> None:
-        """Perform every rename, re-validating each source and destination at
-        operation time. Raises on the first failure (the caller rolls back)."""
+        """Write the journal, then perform every rename, re-validating each
+        source (path and identity) and destination at operation time. Raises
+        on the first failure; the caller reconciles."""
         if not self.ops:
             return
+        refusal = _txn_base_refusal(self.output_dir)
+        if refusal:
+            raise TrackerError(f"{refusal}; nothing changed")
         self.dir.mkdir(parents=True, exist_ok=True)
-        fsutil.atomic_write_json(self.dir / JOURNAL_NAME, self._journal())
+        fsutil.atomic_write_json(self.dir / JOURNAL_NAME, {
+            "txn": self.id, "tracker": str(self.tracker_path), "ops": self.ops})
         for op in self.ops:
             src, dst = Path(op["src"]), Path(op["dst"])
-            now, reason = resolve_contained(src, self.output_dir)
-            if reason or now != src:
-                raise TrackerError(f"{src} changed before it could be moved: {reason or 'path now resolves elsewhere'}")
-            if op["kind"] == "move":
-                dnow, reason = resolve_contained(dst, self.output_dir)
-                if reason or dnow != dst:
-                    raise TrackerError(f"destination {dst} refused: {reason or 'path now resolves elsewhere'}")
+            reason = self._check_end(src, op, staged=False, must_exist=True)
+            if not reason:
+                reason = self._check_end(dst, op, staged=op["kind"] == "delete", must_exist=False)
+            if not reason and os.path.lexists(dst):
+                reason = "destination exists"
+            if reason:
+                raise TrackerError(f"{src} could not be {op['kind']}d: {reason}")
             dst.parent.mkdir(parents=True, exist_ok=True)
             _rename_noclobber(src, dst)
 
     def rollback(self) -> bool:
-        """Put every file back where it was. Returns True if fully restored
-        (the journal is then removed); False leaves the journal for recovery."""
+        """Put every file back where it was. True if fully restored (the
+        journal is then removed); False leaves the journal for recovery."""
         ok = True
         for op in reversed(self.ops):
             src, dst = Path(op["src"]), Path(op["dst"])
-            if os.path.lexists(dst) and not os.path.lexists(src):
-                try:
-                    src.parent.mkdir(parents=True, exist_ok=True)
-                    _rename_noclobber(dst, src)
-                except OSError as e:
-                    ok = False
-                    log.error("could not restore %s from %s: %s", src, dst, e)
-            elif os.path.lexists(dst):
+            if not os.path.lexists(dst):
+                continue  # never moved, or already put back
+            reason = (self._check_end(dst, op, staged=op["kind"] == "delete", must_exist=True)
+                      or self._check_end(src, op, staged=False, must_exist=False))
+            if not reason and os.path.lexists(src):
+                reason = "both it and the original path exist"
+            if reason:
                 ok = False
-                log.error("cannot restore %s: both it and %s exist", src, dst)
+                log.error("REFUSED restore of %s from %s: %s", src, dst, reason)
+                continue
+            try:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                _rename_noclobber(dst, src)
+            except OSError as e:
+                ok = False
+                log.error("could not restore %s from %s: %s", src, dst, e)
         if ok:
             self._cleanup()
         return ok
 
     def finalize(self) -> list[tuple[str, str]]:
-        """After the tracker is saved: remove staged deletes. Each staged file
-        is re-checked (inside this txn dir, allowlisted, a regular file)."""
-        outcomes: list[tuple[str, str]] = []
-        all_ok = True
-        stage_root = self.dir.resolve() if self.dir.exists() else self.dir
+        """After the commit: remove staged deletes, each re-checked (inside
+        this transaction's directory, a regular allowlisted file, the planned
+        identity). Returns ("error", original path) for each one left."""
+        errors: list[tuple[str, str]] = []
         for op in self.ops:
             if op["kind"] != "delete":
                 continue
             staged = Path(op["dst"])
-            try:
-                st = os.lstat(staged)
-            except FileNotFoundError:
+            if not os.path.lexists(staged):
                 continue
-            ok = (not _is_link_or_reparse(st) and stat.S_ISREG(st.st_mode)
-                  and staged.suffix.lower() in ALLOWED_FILE_EXTENSIONS
-                  and staged.resolve().parent == stage_root)
-            if not ok:
-                all_ok = False
-                log.error("REFUSED final delete of staged %s", staged)
-                outcomes.append(("error", op["src"]))
+            reason = self._check_end(staged, op, staged=True, must_exist=True)
+            if reason:
+                log.error("REFUSED final delete of staged %s: %s", staged, reason)
+                errors.append(("error", op["src"]))
                 continue
             try:
                 staged.unlink()
             except OSError as e:
-                all_ok = False
                 log.error("could not remove staged %s: %s (kept; retried on next write)", staged, e)
-                outcomes.append(("error", op["src"]))
-        if all_ok:
+                errors.append(("error", op["src"]))
+        if not errors:
             self._cleanup()
-        return outcomes
+        return errors
+
+    def reconcile(self) -> str:
+        """Settle this transaction against the tracker on disk: 'finished'
+        (committed, staged deletes removed), 'rolled back' (not committed,
+        files restored) or 'pending' (left for the next run)."""
+        try:
+            text = self.tracker_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        except (OSError, ValueError):
+            return "pending"
+        if commit_marker(split_lines(text)) == self.id:
+            return "pending" if self.finalize() else "finished"
+        return "rolled back" if self.rollback() else "pending"
+
+
+def _clear_unstarted(d: Path) -> bool:
+    """Remove a transaction directory that a crash left before its journal
+    was written (empty, or holding only the journal's temp file)."""
+    try:
+        entries = list(d.iterdir())
+        if any(not (e.name.startswith(f".{JOURNAL_NAME}.") and e.name.endswith(".tmp")) for e in entries):
+            return False
+        for e in entries:
+            e.unlink()
+        d.rmdir()
+        return True
+    except OSError:
+        return False
 
 
 def recover_pending(doc: "TrackerDoc", output_dir: Path) -> list[str]:
-    """Finish or undo file transactions an interrupted run left behind.
+    """Settle file transactions an interrupted run left behind, before any
+    writer edits the tracker. Each journal for this tracker is reconciled
+    against the commit marker in the tracker (FileTxn.reconcile).
 
-    A transaction whose tracker row shows the journaled status and Files cell
-    was committed: its staged deletes are removed. Otherwise its files are put
-    back. Only journals for this tracker are touched. Returns log messages.
+    Raises TrackerError if anything is left unsettled (an unreadable journal,
+    a path that fails re-validation, a file that cannot be put back): no
+    writer proceeds over an unsettled transaction, so at most one transaction
+    is ever pending and the marker always decides it. Returns log messages.
     """
     base = output_dir / TXN_DIRNAME
-    if not base.is_dir():
+    if not os.path.lexists(base):
         return []
+    refusal = _txn_base_refusal(output_dir)
+    if refusal:
+        raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
     msgs: list[str] = []
-    rows = {r.id: r for r in doc.rows()}
-    for d in sorted(p for p in base.iterdir() if p.is_dir()):
+    left: list[str] = []
+    for d in sorted(base.iterdir()):
+        try:
+            if _is_link_or_reparse(os.lstat(d)):
+                left.append(f"{d}: a symlink or reparse point")
+                continue
+        except OSError as e:
+            left.append(f"{d}: {e}")
+            continue
+        if not d.is_dir():
+            continue
+        if not (d / JOURNAL_NAME).exists():
+            if not _clear_unstarted(d):
+                left.append(f"{d}: files without a journal")
+            continue
         try:
             txn = FileTxn.load(d, output_dir)
-        except (OSError, ValueError, KeyError) as e:
-            msgs.append(f"unreadable transaction journal in {d}: {e}; left for manual review")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            left.append(f"{d}: unreadable journal ({e})")
             continue
         if path_key(txn.tracker_path) != path_key(doc.path):
             continue
-        row = rows.get(txn.row_id)
-        committed = (row is not None and canonical_status(row.status) == txn.new_status
-                     and row.files == txn.new_files)
-        if committed:
-            txn.finalize()
-            msgs.append(f"finished an interrupted transaction for row {txn.row_id}")
-        elif txn.rollback():
-            msgs.append(f"rolled back an interrupted transaction for row {txn.row_id}")
+        outcome = txn.reconcile()
+        if outcome == "pending":
+            left.append(f"{d}: could not be finished or rolled back (see the log above)")
         else:
-            msgs.append(f"could not fully roll back {d}; see the log")
+            msgs.append(f"{outcome} an interrupted file transaction ({txn.id})")
+    try:
+        base.rmdir()
+    except OSError:
+        pass
     for m in msgs:
         log.warning("%s", m)
+    if left:
+        raise TrackerError("an earlier tracker command left file changes that could not be settled; "
+                           "nothing changed. Check these by hand, then move the directory aside:\n  "
+                           + "\n  ".join(left))
     return msgs
 
 
 # ---------------------------------------------------------------------------
-# Locking: one writer at a time across processes
+# Locking: one writer at a time across processes and threads
 # ---------------------------------------------------------------------------
 
 LOCK_TIMEOUT_DEFAULT = 15.0
-LOCK_STALE_SECONDS = 600.0
-_held_locks: dict[str, int] = {}
 
 
-def _hostname() -> str:
-    import socket
-    return socket.gethostname()
+@dataclass
+class _PathLock:
+    mutex: threading.RLock = field(default_factory=threading.RLock)
+    depth: int = 0
+    fd: int | None = None
 
 
-def _pid_alive(pid: int) -> bool:
-    """Whether a process with this pid exists. Never signals it: on Windows
-    os.kill(pid, 0) would terminate the process."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5  # access denied: it exists
-        try:
-            code = wintypes.DWORD()
-            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return True
-            return code.value == 259  # STILL_ACTIVE
-        finally:
-            k32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+_lock_registry: dict[str, _PathLock] = {}
+_lock_registry_guard = threading.Lock()
 
 
 def lock_path_for(tracker_path: Path) -> Path:
     return tracker_path.with_name(tracker_path.name + ".lock")
 
 
-def _lock_is_stale(text: str, age: float) -> bool:
+def _os_trylock(fd: int) -> bool:
+    """Take the OS lock on byte 0 of the lock file without blocking."""
     try:
-        info = json.loads(text)
-        pid, host = int(info["pid"]), str(info["host"])
-    except (ValueError, KeyError, TypeError):
-        # Unreadable: a writer may be between create and write. Give it time.
-        return age > 5.0
-    if host == _hostname() and not _pid_alive(pid):
-        return True
-    return age > LOCK_STALE_SECONDS
-
-
-def _break_if_stale(lock: Path) -> bool:
-    """Remove a stale lock. Returns True if the caller should retry at once."""
-    try:
-        text = lock.read_text(encoding="utf-8")
-        age = time.time() - lock.stat().st_mtime
-    except FileNotFoundError:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:  # haven't verified on POSIX in this environment (Windows-only test runs)
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError:
         return False
-    if not _lock_is_stale(text, age):
-        return False
-    # Rename first so two breakers cannot both win; then confirm we took the
-    # lock we judged stale, and put it back if a fresh one slipped in.
-    aside = lock.with_name(f"{lock.name}.stale-{secrets.token_hex(4)}")
+
+
+def _os_unlock(fd: int) -> None:
     try:
-        os.rename(lock, aside)
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
-        return True
-    try:
-        taken = aside.read_text(encoding="utf-8")
-    except OSError:
-        taken = text
-    if taken != text:
-        try:
-            _rename_noclobber(aside, lock)
-        except OSError:
-            log.warning("a tracker lock changed hands while being broken; left at %s", aside)
-        return True
-    try:
-        aside.unlink()
-    except OSError:
-        pass
-    log.warning("broke a stale tracker lock (%s)", text.strip()[:200])
-    return True
+        pass  # closing the descriptor releases it as well
+    finally:
+        os.close(fd)
 
 
 @contextmanager
 def tracker_lock(tracker_path: Path, timeout: float | None = None):
-    """Hold `<tracker>.lock` (created exclusively) for the body. Re-entrant
-    within one process. Raises TrackerError if another live writer holds it
-    past `timeout` seconds."""
-    key = os.path.normcase(os.path.abspath(tracker_path))
-    if key in _held_locks:
-        _held_locks[key] += 1
+    """Hold the writer lock for `tracker_path` for the body.
+
+    The lock is an OS byte-range lock (msvcrt.locking on Windows,
+    fcntl.flock elsewhere) on the stable file `<tracker>.lock`. The OS drops
+    it when the holder exits or dies, so there is nothing stale to break, and
+    the file itself is never deleted. Re-entrant for the owning thread only;
+    another thread or process waits up to `timeout` seconds and then gets a
+    TrackerError.
+    """
+    lock = lock_path_for(Path(tracker_path))
+    key = os.path.normcase(os.path.abspath(lock))
+    with _lock_registry_guard:
+        held = _lock_registry.setdefault(key, _PathLock())
+    wait = LOCK_TIMEOUT_DEFAULT if timeout is None else max(timeout, 0.0)
+    deadline = time.monotonic() + wait
+    busy = (f"tracker is locked by another writer ({lock}); nothing changed. "
+            "Retry when the other tracker command has finished.")
+    if not (held.mutex.acquire(timeout=wait) if wait > 0 else held.mutex.acquire(blocking=False)):
+        raise TrackerError(busy)
+    try:
+        if held.depth == 0:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+            except OSError as e:
+                raise TrackerError(f"cannot open the tracker lock {lock}: {e}; nothing changed") from None
+            while not _os_trylock(fd):
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise TrackerError(busy)
+                time.sleep(0.02 + random.random() * 0.08)
+            held.fd = fd
+        held.depth += 1
         try:
             yield
         finally:
-            _held_locks[key] -= 1
-        return
-    lock = lock_path_for(Path(tracker_path))
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    token = secrets.token_hex(8)
-    payload = json.dumps({"pid": os.getpid(), "host": _hostname(), "token": token, "time": time.time()})
-    deadline = time.monotonic() + (LOCK_TIMEOUT_DEFAULT if timeout is None else timeout)
-    denied: OSError | None = None
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            fd = None
-        except PermissionError as e:
-            # On Windows an old lock that is mid-delete raises this; with no
-            # lock file at all it means the directory is not writable.
-            fd = None
-            denied = None if os.path.lexists(lock) else e
-        if fd is not None:
-            break
-        # The deadline is checked on every pass, so neither a lock that can't
-        # be broken nor an unwritable directory can spin forever.
-        if time.monotonic() >= deadline:
-            if denied is not None:
-                raise TrackerError(f"cannot create the tracker lock {lock}: {denied}; nothing changed") from None
-            try:
-                holder = lock.read_text(encoding="utf-8").strip()
-            except OSError:
-                holder = "unknown"
-            raise TrackerError(
-                f"tracker is locked by another writer ({holder}); nothing changed. Retry, or "
-                f"delete {lock} if no tracker command is running") from None
-        if denied is None and os.path.lexists(lock) and _break_if_stale(lock):
-            continue
-        time.sleep(0.02 + random.random() * 0.08)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        if json.loads(lock.read_text(encoding="utf-8")).get("token") != token:
-            raise TrackerError(f"lost the tracker lock {lock} to another writer; nothing changed")
-    except (OSError, ValueError) as e:
-        raise TrackerError(f"cannot verify the tracker lock {lock}: {e}") from None
-    _held_locks[key] = 1
-    try:
-        yield
+            held.depth -= 1
+            if held.depth == 0 and held.fd is not None:
+                fd, held.fd = held.fd, None
+                _os_unlock(fd)
     finally:
-        del _held_locks[key]
-        try:
-            if json.loads(lock.read_text(encoding="utf-8")).get("token") == token:
-                lock.unlink()
-        except (OSError, ValueError):
-            pass
+        held.mutex.release()
 
 
 # ---------------------------------------------------------------------------
@@ -1155,25 +1278,103 @@ def template_sections(template_text: str | None = None) -> tuple[str, dict[str, 
 DEFAULT_HEADER: tuple[str, ...] = tuple(c.lower() for c in COLUMNS)
 
 
+def strip_markers(text: str) -> str:
+    """Remove id-marker-like comments from NEW input (add values, --note), so
+    text taken from a JD or an email can never plant or hide a row id.
+    Existing cell text is never filtered: writes keep it exactly."""
+    return _ANY_MARKER_RE.sub("", text or "").strip()
+
+
 def format_row(values: dict[str, str], header: Iterable[str] | None = None,
                row_id: str | None = None) -> str:
     """One table line in `header`'s column order (default: COLUMNS). Keys of
     `values` match column names case-insensitively. With `row_id`, the hidden
-    id marker ends the Notes cell (or the last cell if there is no Notes)."""
+    id marker ends the Notes cell (or the last cell if there is no Notes);
+    only that trailing marker is ever read as the row's id."""
     names = list(header) if header is not None else list(DEFAULT_HEADER)
-    vals = {k.lower(): _ANY_MARKER_RE.sub("", v or "").strip() for k, v in values.items()}
+    vals = {k.lower(): (v or "").strip() for k, v in values.items()}
     cells = [escape_cell(vals.get(n, "")) if n else "" for n in names]
     if row_id:
-        named = [i for i, n in enumerate(names) if n]
-        idx = names.index("notes") if "notes" in names else (named[-1] if named else len(names) - 1)
+        idx = _id_index(names)
         marker = f"<!-- id:{row_id} -->"
         cells[idx] = f"{cells[idx]} {marker}" if cells[idx] else marker
     return "| " + " | ".join(cells) + " |"
 
 
+def _splice(line: str, names: list[str], updates: dict[str, str], row_id: str) -> str:
+    """`line` with the cells named in `updates` replaced and the id marker set.
+    Every other cell keeps its exact text, so a write never re-serializes (and
+    never loses) content it was not asked to change."""
+    lead, parts, tail = _raw_cells(line)
+    width = len(names)
+    if len(parts) > width:
+        parts = parts[: width - 1] + ["|".join(parts[width - 1:])]
+    pos = {n: k for k, n in enumerate(names) if n}
+    k_id = _id_index(names)
+    need = max([pos[n] for n in updates] + [k_id])
+    parts += [" "] * (need + 1 - len(parts))
+    for n, v in updates.items():
+        parts[pos[n]] = f" {escape_cell(v)} "
+    # The marker goes right after the cell's text; the cell's own padding
+    # stays after it, so an aligned table stays aligned byte for byte.
+    cell = parts[k_id]
+    pad = cell[len(cell.rstrip()):]
+    m = _ID_MARKER_RE.search(cell)
+    body = (cell[: m.start()] if m else cell).rstrip()
+    parts[k_id] = f"{body} <!-- id:{row_id} -->{pad}"
+    return lead + "|".join(parts) + tail
+
+
 def _missing_columns(values: dict[str, str], header: list[str]) -> list[str]:
     """Columns with a value that `header` has no place for."""
     return [k for k, v in values.items() if (v or "").strip() and k not in header]
+
+
+def rewrite_row(row: TrackerRow, dest: list[str], updates: dict[str, str], row_id: str) -> str:
+    """The row's line for a table with header `dest`, with `updates` (keyed by
+    lowercased column name) applied and its id marker set.
+
+    Under the row's own header the line is spliced: cells not changed keep
+    their exact text, including text under unlabeled columns. Under another
+    header the row is rebuilt by column name, and refused (TrackerError) if a
+    value would be lost: a named column `dest` lacks, or any text under an
+    unlabeled column."""
+    same = dest == row.header
+    values = dict(updates) if same else {**row.cells, **updates}
+    lost = _missing_columns(values, dest)
+    if not same:
+        lost += [f"column {k + 1} (no header name)" for k, _ in row.unlabeled]
+    if lost:
+        raise TrackerError(
+            f"refused {row.id}: the destination table has no place for "
+            f"{', '.join(lost)}; align the section headers first. Nothing changed.")
+    if same:
+        changed = {n: v for n, v in updates.items() if row.cells.get(n, "") != v}
+        return _splice(row.raw, dest, changed, row_id)
+    return format_row(values, dest, row_id)
+
+
+# The tracker side of a file transaction's commit (see FileTxn): the id of the
+# last transaction whose tracker save completed. It is written in the same
+# atomic save as the row change, so "marker == journal id" means committed.
+_COMMIT_RE = re.compile(r"^<!--\s*tracker-txn:\s*([0-9]+-[0-9a-f]+)\b.*-->\s*$")
+
+
+def commit_marker(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        m = _COMMIT_RE.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def with_commit_marker(lines: list[str], txn_id: str) -> list[str]:
+    """`lines` with one commit-marker line, naming `txn_id`, as the last line."""
+    out = [ln for ln in lines if not _COMMIT_RE.match(ln)]
+    while out and not out[-1].strip():
+        out.pop()
+    return out + ["", f"<!-- tracker-txn: {txn_id} (last file transaction; kept by tracker.py, "
+                      "do not edit) -->"]
 
 
 _UNCHECKED = object()
@@ -1218,6 +1419,19 @@ class TrackerDoc:
     def rows(self) -> list[TrackerRow]:
         return _parse_lines(self.lines)
 
+    def check_accounted(self) -> None:
+        """Refuse (TrackerError) while any line looks like a row the parser
+        does not read: a write must never act on a tracker it half-reads."""
+        problems = scan_lines(self.lines)[1]
+        if problems:
+            raise TrackerError(f"{self.path} has {len(problems)} line(s) that look like application rows "
+                               "but are not read as tracker rows; nothing changed. Fix them by hand "
+                               "(add the leading `|`, or move them under a table header with Status and "
+                               "URL columns):\n  " + "\n  ".join(problems))
+
+    def set_commit_marker(self, txn_id: str) -> None:
+        self.lines = with_commit_marker(self.lines, txn_id)
+
     def get(self, rid: str) -> TrackerRow:
         rows = self.rows()
         exact = [r for r in rows if r.id == rid]
@@ -1235,11 +1449,12 @@ class TrackerDoc:
         raise TrackerError(f"id {rid!r} is ambiguous: {', '.join(r.id for r in pref)}")
 
     def stamp_ids(self) -> None:
-        """Write each unmarked row's current id into it, so later moves cannot
-        renumber rows that share an identity. Run before any other edit."""
+        """Write each unmarked row's current id into it, so ids never shift
+        once a row has been written. Only the marker is inserted; every cell
+        keeps its exact text. Run before any other edit."""
         for r in self.rows():
             if not r.persisted:
-                self.lines[r.line_no] = format_row(r.cells, r.header, r.id)
+                self.lines[r.line_no] = _splice(r.raw, r.header, {}, r.id)
 
     def _section_table(self, section: str) -> tuple[int, list[str]] | None:
         """(line index right after the section's table separator, header)."""
@@ -1366,10 +1581,11 @@ class TransitionResult:
     files: list[tuple[str, str]] = field(default_factory=list)  # (outcome, path)
     dry_run: bool = False
     recovered: list[str] = field(default_factory=list)
+    plan: str = ""
 
     def to_dict(self) -> dict:
         return {
-            "id": self.row.id, "version": self.row.version,
+            "id": self.row.id, "version": self.row.version, "plan": self.plan,
             "company": self.row.company, "role": self.row.role,
             "old_status": self.old_status, "new_status": self.new_status,
             "old_section": self.old_section, "new_section": self.new_section,
@@ -1384,13 +1600,13 @@ def _group_members(link_target: Path) -> list[Path]:
     return with_companions([link_target])
 
 
-def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section: str | None,
-                output_dir: Path, shared: set[str], txn: FileTxn, dry_run: bool,
-                result: TransitionResult) -> str:
-    """Plan the retention-rule file ops for one transition into `txn` and
-    return the new Files cell. Each link's artifact group is handled as a
-    unit: every member passes, or the whole group is left in place and keeps
-    its link."""
+def _plan_files(files_cell: str, new_section: str, old_section: str | None, output_dir: Path,
+                shared: set[str], txn: FileTxn, dry_run: bool,
+                outcomes: list[tuple[str, str]]) -> str:
+    """Plan the retention-rule file ops for one row into `txn`, append an
+    (outcome, path) per file to `outcomes`, and return the new Files cell.
+    Each link's artifact group is handled as a unit: every member passes, or
+    the whole group is left in place and keeps its link."""
     declining = new_section == "Declined"
     submitting = old_section == "Queued" and new_section == "In Process"
     if not (declining or submitting):
@@ -1398,6 +1614,7 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
     links = parse_links(files_cell)
     if not links:
         return files_cell
+    verb = "delete" if declining else "move"
     applied_dir = output_dir / "applied"
     new_links: list[Link | tuple[str, str]] = []
     for lk in links:
@@ -1410,7 +1627,7 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
         if any(path_key(m) in shared for m in members):
             for m in existing or [target]:
                 log.warning("not touching %s: another tracker row links it", m)
-                result.files.append(("shared", str(m)))
+                outcomes.append(("shared", str(m)))
             new_links.append(lk)
             continue
         if not existing:
@@ -1419,8 +1636,8 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
             if declining:
                 reason = _lexical_refusal(target, output_dir)
                 if reason:
-                    log.warning("REFUSED %s: %s", target, reason)
-                    result.files.append(("refused", str(target)))
+                    log.warning("REFUSED %s %s: %s", verb, target, reason)
+                    outcomes.append(("refused", str(target)))
                     new_links.append(lk)
                 continue
             new_links.append(lk)
@@ -1430,8 +1647,8 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
         for m in existing:
             rp, reason = resolve_contained(m, output_dir)
             if reason:
-                log.warning("REFUSED %s: %s", m, reason)
-                result.files.append(("refused", str(m)))
+                log.warning("REFUSED %s %s: %s", verb, m, reason)
+                outcomes.append(("refused", str(m)))
                 refused = True
             else:
                 resolved.append(rp)
@@ -1441,7 +1658,7 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
         if declining:
             for m, rp in zip(existing, resolved):
                 txn.add_delete(rp)
-                result.files.append(("would-delete" if dry_run else "deleted", str(m)))
+                outcomes.append(("would-delete" if dry_run else "deleted", str(m)))
             continue
         # Submitting: move the group into applied/ only if every destination
         # name (for all three extensions) is free.
@@ -1451,7 +1668,7 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
             already = False
         if already:
             for m in existing:
-                result.files.append(("already", str(m)))
+                outcomes.append(("already", str(m)))
             new_links.append(lk)
             continue
         taken = [applied_dir / m.name for m in members if os.path.lexists(applied_dir / m.name)]
@@ -1467,14 +1684,50 @@ def _plan_files(row: TrackerRow, files_cell: str, new_section: str, old_section:
             for t in taken:
                 log.warning("not moving the %s group: %s already exists", target.stem, t)
             for m in existing:
-                result.files.append(("exists" if taken else "refused", str(m)))
+                outcomes.append(("exists" if taken else "refused", str(m)))
             new_links.append(lk)
             continue
         for m, rp, dp in zip(existing, resolved, dests):
             txn.add_move(rp, dp)
-            result.files.append(("would-move" if dry_run else "moved", str(m)))
+            outcomes.append(("would-move" if dry_run else "moved", str(m)))
         new_links.append((lk.label, to_tilde(applied_dir / target.name)))
     return build_files_cell(new_links)
+
+
+def _prepare_write(doc: TrackerDoc, output_dir: Path, dry_run: bool) -> list[str]:
+    """What every writer does under the lock before it edits the tracker:
+    refuse a stale snapshot, refuse a tracker with rows it cannot read, and
+    settle file transactions an interrupted run left (a dry run changes
+    nothing, so it leaves them for the next real write)."""
+    doc.check_fresh()
+    doc.check_accounted()
+    return [] if dry_run else recover_pending(doc, output_dir)
+
+
+def _commit(doc: TrackerDoc, txn: FileTxn, edit) -> list[tuple[str, str]]:
+    """Apply `edit` to the document, run the file ops, and save, as one
+    transaction: the save carries the transaction's commit marker, so any
+    failure is settled by FileTxn.reconcile() against what reached the disk
+    (committed: roll forward; not committed: files and document restored).
+    Returns finalize() outcomes."""
+    snapshot = list(doc.lines)
+    try:
+        edit()
+        if txn.ops:
+            doc.set_commit_marker(txn.id)
+        txn.execute()
+        doc.save()
+    except BaseException as e:
+        outcome = txn.reconcile() if txn.ops else "rolled back"
+        if outcome != "finished":
+            doc.lines = snapshot
+        if isinstance(e, OSError):
+            state = {"finished": "the tracker WAS updated",
+                     "rolled back": "nothing changed, files restored",
+                     "pending": "files NOT fully restored; the next write retries (see the log)"}[outcome]
+            raise TrackerError(f"could not update the tracker ({e}); {state}") from e
+        raise
+    return txn.finalize()
 
 
 def transition(
@@ -1486,6 +1739,7 @@ def transition(
     note: str | None = None,
     expect_status: str | None = None,
     expect_version: str | None = None,
+    expect_plan: str | None = None,
     today: str | None = None,
     keep_files: bool = False,
     dry_run: bool = False,
@@ -1493,15 +1747,13 @@ def transition(
 ) -> TransitionResult:
     """Change one row's status under the tracker lock.
 
-    Order: lock, check the snapshot is current, recover leftover file
-    transactions, validate, plan file ops, stage them, save, finalize. Any
-    failure before the save completes restores the files and the document.
+    Order: lock; check the snapshot is current and every row is readable;
+    settle leftover file transactions; validate; plan file ops; then stage
+    them and save with the commit marker (_commit); finalize. `expect_plan`
+    binds a confirmation to the exact file ops a dry run showed.
     """
     with tracker_lock(doc.path, lock_timeout):
-        doc.check_fresh()
-        # A dry run changes nothing, so it leaves interrupted transactions for
-        # the next real write to recover.
-        recovered = [] if dry_run else recover_pending(doc, output_dir)
+        recovered = _prepare_write(doc, output_dir, dry_run)
         row = doc.get(rid)
         old = row.status
         if expect_status and canonical_status(old) != canonical_status(expect_status):
@@ -1515,55 +1767,39 @@ def transition(
         new = canonical_status(new_status)
         new_section = SECTION_FOR_STATUS[new]
         old_section = row.section if row.section in SECTIONS else section_for(old)
-        today = today or date.today().isoformat()
-
-        values = dict(row.cells)
-        values["status"] = new
-        values["last update"] = today
-        if note:
-            clean = flatten(note)
-            values["notes"] = f"{values.get('notes', '')} {clean}".strip()
-
+        updates = {"status": new, "last update": today or date.today().isoformat()}
+        clean = strip_markers(flatten(note or ""))
+        if clean:
+            updates["notes"] = f"{row.notes} {clean}".strip()
         moves_section = new_section != row.section and row.section in SECTIONS
         dest_header = doc.section_header(new_section) if moves_section else row.header
-        missing = _missing_columns(values, dest_header)
-        if missing:
-            raise TrackerError(
-                f"refused {row.id}: the destination table has no column for {', '.join(missing)}; "
-                "align the section headers first. Nothing changed.")
 
         result = TransitionResult(row, old, new, old_section, new_section, dry_run=dry_run,
                                   recovered=recovered)
-        files_cell = values.get("files", "")
-        txn = FileTxn(output_dir, tracker_path=doc.path, row_id=row.id, new_status=new, new_files="")
-        if not keep_files:
+        txn = FileTxn(output_dir, doc.path)
+        if not keep_files and "files" in row.cells:
             # Files another row still links (a re-application reuses the same
             # file names) are never moved or deleted on this row's behalf.
             shared = paths_linked_by(doc.rows(), output_dir, exclude_id=row.id)
-            new_files = _plan_files(row, files_cell, new_section, old_section, output_dir,
-                                    shared, txn, dry_run, result)
-            if "files" in values:
-                values["files"] = new_files
-        txn.new_files = values.get("files", "")
-        new_line = format_row(values, dest_header, row.id)
+            new_files = _plan_files(row.files, new_section, old_section, output_dir,
+                                    shared, txn, dry_run, result.files)
+            if new_files != row.files:
+                updates["files"] = new_files
+        new_line = rewrite_row(row, dest_header, updates, row.id)  # refuses before any file op
+        result.plan = hashlib.sha1(json.dumps(
+            [row.id, row.version, new, txn.plan_key()]).encode("utf-8")).hexdigest()[:10]
+        if expect_plan and expect_plan != result.plan:
+            raise TrackerError(f"the file changes for {row.id} differ from the reviewed plan (plan "
+                               f"{result.plan}, expected {expect_plan}); nothing changed. Run --dry-run "
+                               "again and review it.")
         if dry_run:
             return result
 
-        snapshot = list(doc.lines)
-        try:
-            txn.execute()
+        def edit() -> None:
             doc.stamp_ids()
             doc.replace_row(doc.get(row.id), new_line, new_section)
-            doc.save()
-        except BaseException as e:
-            doc.lines = snapshot
-            restored = txn.rollback()
-            if isinstance(e, OSError):
-                state = "files restored" if restored else "files NOT fully restored; see the log"
-                raise TrackerError(f"could not update the tracker ({e}); nothing changed, {state}") from e
-            raise
-        for outcome, path in txn.finalize():
-            result.files.append((outcome, path))
+
+        result.files += _commit(doc, txn, edit)
         return result
 
 
@@ -1582,6 +1818,7 @@ def add_row(
     company: str,
     role: str,
     url: str,
+    output_dir: Path,
     status: str = "queued",
     date_applied: str | None = None,
     score: str = "",
@@ -1590,19 +1827,19 @@ def add_row(
     jd: str | None = None,
     notes: str = "",
     dry_run: bool = False,
-    output_dir: Path | None = None,
     lock_timeout: float | None = None,
 ) -> TrackerRow:
     st = canonical_status(status)
     if st not in SECTION_FOR_STATUS:
         raise TrackerError(f"unknown status {status!r} (valid: {', '.join(STATUSES)})")
-    if not company.strip() or not role.strip():
+    company, role, url, score, notes = (strip_markers(v) for v in (company, role, url, score, notes))
+    if not company or not role:
         raise TrackerError("company and role are required")
     today = date.today().isoformat()
     links = [(label, to_tilde(Path(os.path.expanduser(p))))
              for label, p in (("resume", resume), ("cover", cover), ("jd", jd)) if p]
     values = {
-        "Date Applied": date_applied or today,
+        "Date Applied": strip_markers(date_applied or today),
         "Company": company,
         "Role": role,
         "Status": st,
@@ -1614,9 +1851,7 @@ def add_row(
     }
     section = SECTION_FOR_STATUS[st]
     with tracker_lock(doc.path, lock_timeout):
-        doc.check_fresh()
-        if output_dir is not None and not dry_run:
-            recover_pending(doc, output_dir)
+        _prepare_write(doc, output_dir, dry_run)
         rows = doc.rows()
         probe = _parse_lines(["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS),
                               format_row(values)])[0]
@@ -1630,9 +1865,12 @@ def add_row(
         if dry_run:
             probe.id, probe.section = rid, section
             return probe
-        doc.stamp_ids()
-        doc.insert_row(section, line)
-        doc.save()
+
+        def edit() -> None:
+            doc.stamp_ids()
+            doc.insert_row(section, line)
+
+        _commit(doc, FileTxn(output_dir, doc.path), edit)
         return next(r for r in doc.rows() if r.id == rid)
 
 
@@ -1805,6 +2043,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--expect-status", help="refuse unless the row currently has this status")
     t.add_argument("--expect-version",
                    help="refuse unless the row is unchanged since it was reviewed (the `version` from find/--dry-run)")
+    t.add_argument("--expect-plan",
+                   help="refuse unless the file changes match the reviewed plan (the `plan` from --dry-run)")
     t.add_argument("--keep-files", action="store_true", help="skip the file move/delete")
     t.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     t.add_argument("--json", action="store_true")
@@ -1886,7 +2126,8 @@ def main(argv: list[str] | None = None) -> int:
                 doc = TrackerDoc.load(tracker_path)
                 res = transition(doc, args.id, args.status, output_dir, note=args.note,
                                  expect_status=args.expect_status, expect_version=args.expect_version,
-                                 keep_files=args.keep_files, dry_run=args.dry_run)
+                                 expect_plan=args.expect_plan, keep_files=args.keep_files,
+                                 dry_run=args.dry_run)
             if args.json:
                 print(json.dumps(res.to_dict(), indent=2))
             else:
@@ -1896,6 +2137,8 @@ def main(argv: list[str] | None = None) -> int:
                       f"{res.old_status} -> {res.new_status}{moved}")
                 for outcome, p in res.files:
                     print(f"  {outcome}\t{p}")
+                if args.dry_run:
+                    print(f"  version\t{res.row.version}\n  plan\t{res.plan}")
             refused = [p for o, p in res.files if o in ("refused", "error", "exists", "shared")]
             if refused:
                 print(f"WARNING: {len(refused)} file(s) left in place (refused, shared or failed); see above",

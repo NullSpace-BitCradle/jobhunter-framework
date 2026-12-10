@@ -140,9 +140,12 @@ class TestParser:
         rows = list(iter_tracker_rows(text))
         assert len({r.id for r in rows}) == 3
         assert rows[1].id == rows[0].id + "-2"
-        # Status changes do not change the id.
-        moved = list(iter_tracker_rows(text.replace("| queued |", "| applied |", 1)))
-        assert moved[0].id == rows[0].id
+        # Round 3: an unmarked row's id is a digest of its content (so a hand
+        # reorder can never hand a reviewed id to another row), and every
+        # write stamps it as a marker. A persisted id survives status changes.
+        stamped = "\n".join([HEADER, SEP, _row(status="applied", notes=f"<!-- id:{rows[0].id} -->")])
+        moved = list(iter_tracker_rows(stamped))
+        assert moved[0].id == rows[0].id and moved[0].persisted
 
     def test_blank_line_or_text_between_rows_keeps_the_table(self):
         text = "\n".join([HEADER, SEP, _row(company="A"), "", "stray note", _row(company="B")])
