@@ -1,10 +1,18 @@
 #!/usr/bin/env bun
-// Check generated TeX source for direct file I/O and shell-related commands.
+// Cheap first pass over generated TeX source: direct file I/O, catcode and
+// token-building primitives. This is a speed bump, not the security boundary:
+// a regex cannot track category codes, so tools/safe-compile.ts compiles in an
+// empty temp dir and checks the recorder file. The list stays broad anyway so
+// obvious attempts fail before pdflatex starts.
 
 import { readFileSync } from "node:fs";
 import { normalizeEol } from "./latex";
 
-const blocked = new Set(["input", "include", "openin", "read", "readline", "write", "openout", "catcode"]);
+const blocked = new Set([
+  "input", "include", "openin", "read", "readline", "write", "openout", "catcode",
+  "filecontents", "verb", "makeatletter", "csname", "scantokens", "pdfobj", "pdffiledump", "pdfmdfivesum",
+  "pdffilesize", "InputIfFileExists", "lstinputlisting", "verbatiminput",
+]);
 
 export function findUnsafeTex(tex: string): { token: string; line: number }[] {
   const findings: { token: string; line: number }[] = [];
@@ -15,6 +23,11 @@ export function findUnsafeTex(tex: string): { token: string; line: number }[] {
       const [token, command] = match;
       if (token === "^^") {
         findings.push({ token, line: i + 1 });
+        continue;
+      }
+      // \begin{filecontents*}: the environment name is not a control sequence.
+      if (command === "begin" && /^[ \t]*\{[ \t]*filecontents/.test(line.slice(match.index + token.length))) {
+        findings.push({ token: "\\begin{filecontents}", line: i + 1 });
         continue;
       }
       if (!blocked.has(command)) continue;

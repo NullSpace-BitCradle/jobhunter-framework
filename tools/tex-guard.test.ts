@@ -16,6 +16,20 @@ test.each([
   [String.raw`\input{./glyphtounicode}`, "\\input"],
   [String.raw`\input glyphtounicode`, "\\input"],
   ["^^", "^^"],
+  [String.raw`\csname input\endcsname{x}`, "\\csname"],
+  [String.raw`\InputIfFileExists{x}{}{}`, "\\InputIfFileExists"],
+  [String.raw`\makeatletter\@@input x`, "\\makeatletter"],
+  [String.raw`\scantokens{x}`, "\\scantokens"],
+  [String.raw`\immediate\pdfobj stream file {x}`, "\\pdfobj"],
+  [String.raw`\pdffiledump offset 0 length 8 {x}`, "\\pdffiledump"],
+  [String.raw`\pdfmdfivesum file {x}`, "\\pdfmdfivesum"],
+  [String.raw`\pdffilesize{x}`, "\\pdffilesize"],
+  [String.raw`\lstinputlisting{x}`, "\\lstinputlisting"],
+  [String.raw`\verbatiminput{x}`, "\\verbatiminput"],
+  [String.raw`\verb|%|\input{x}`, "\\verb"],
+  [String.raw`\filecontents{x}{y}`, "\\filecontents"],
+  [String.raw`\begin{filecontents*}[overwrite]{x}`, "\\begin{filecontents}"],
+  [String.raw`\begin {filecontents}{x}`, "\\begin{filecontents}"],
 ])("flags disallowed source in %s", (tex, token) => {
   expect(findUnsafeTex(`${tex}\n\\begin{document}`)).toEqual([{ token, line: tex.split("\n").length }]);
 });
