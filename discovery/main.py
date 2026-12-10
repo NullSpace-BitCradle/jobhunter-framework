@@ -36,6 +36,7 @@ from fsutil import (
     StateFileError, atomic_write_json, keep_backup, load_json_object, write_new_text,
 )
 import candidates as candidates_mod
+import tracker as tracker_mod
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent      # discovery/
@@ -139,43 +140,12 @@ BOARD_DESCRIPTIONS_FILENAME = "board-descriptions.json"
 # Dry runs write `dryrun-*.md` and are deliberately NOT matched here.
 DIGEST_NAME_RE = re.compile(r"^digest-(\d{4}-\d{2}-\d{2})(?:-\d{6}(?:_\d+)?)?\.md$")
 
-# Matches a tracker row where the first cell is an ISO date (YYYY-MM-DD). Robust
-# against year boundaries and accidental text that happens to start with "| 20".
-_TRACKER_DATE_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\b")
-
-# Terminal statuses used as the durable discovery skip-list. The canonical
-# spelling is `withdrew` (matching README, CLAUDE.md, applications.template.md,
-# /decline, and every row set by slash commands). `withdrawn` is tolerated as
-# a historical alias so tracker files hand-edited before the 4-section
-# restructure don't silently drop from the skip-list.
-_TRACKER_TERMINAL_STATUSES = {"withdrew", "withdrawn", "rejected", "declined_anti_target"}
-
-# Valid tracker statuses for reference and filtering. Ordered by state-machine
-# position (first = earliest, last = terminal). Both `withdrew` (canonical) and
-# `withdrawn` (legacy alias) are accepted.
-_TRACKER_ALL_STATUSES = {
-    "queued", "applied", "ack", "screen", "interview", "offer",
-    "rejected", "withdrew", "withdrawn", "declined_anti_target",
-}
-
-
-def _parse_tracker_header(lines: list[str]) -> dict[str, int] | None:
-    """Find the markdown table header and return {column_name: index}.
-
-    Returns None if the header isn't found. Column names are lowercased and
-    stripped so callers can do case-insensitive lookups.
-    """
-    for line in lines:
-        if not line.startswith("|") or "---" in line:
-            continue
-        cells = [c.strip().lower() for c in line.split("|")]
-        # Header cells include leading/trailing empties from `|...|`; drop them
-        cells_nonempty = [c for c in cells if c]
-        if "status" in cells_nonempty and "url" in cells_nonempty:
-            # Return index map using the full split (including empty sentinel cells)
-            # so indices line up with data-row cells produced by the same `split("|")`.
-            return {name: idx for idx, name in enumerate(cells) if name}
-    return None
+# The tracker schema (statuses, sections, columns) and its escape-aware row
+# parser live in tracker.py. These aliases keep the old names importable.
+# Terminal statuses are the durable discovery skip-list; `withdrawn` is
+# tolerated as a legacy alias of the canonical `withdrew`.
+_TRACKER_TERMINAL_STATUSES = set(tracker_mod.TERMINAL_STATUSES)
+_TRACKER_ALL_STATUSES = set(tracker_mod.ALL_STATUSES)
 
 
 def load_tracker_urls(
@@ -188,38 +158,16 @@ def load_tracker_urls(
     a set, returns only URLs in rows whose status matches. Always normalizes
     URLs so tracking-param drift doesn't defeat equality checks.
 
-    Uses header-based column lookup so tracker schema changes don't silently
-    break the parser.
+    Rows come from tracker.iter_tracker_rows (header-based, escape-aware).
     """
     if not applications_file or not applications_file.exists():
         return set()
     urls: set[str] = set()
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            logging.warning("Applications tracker %s: no header row found", applications_file)
-            return set()
-        status_idx = header.get("status")
-        url_idx = header.get("url")
-        if status_idx is None or url_idx is None:
-            logging.warning("Applications tracker %s: missing Status or URL column", applications_file)
-            return set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if statuses is not None and row.status not in statuses:
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, url_idx):
-                continue
-            status = cells[status_idx].lower()
-            if statuses is not None and status not in statuses:
-                continue
-            url = cells[url_idx]
-            # Strip markdown auto-link wrappers (<url>) and link syntax ([text](url))
-            url = url.strip().strip("<>")
-            if url.startswith("[") and "](" in url and url.endswith(")"):
-                url = url.split("](", 1)[1].rstrip(")")
-            normalized = normalize_url(url)
+            normalized = normalize_url(row.url)
             if normalized:
                 urls.add(normalized)
     except Exception as e:
@@ -254,37 +202,17 @@ def load_tracker_identity_keys(
     urls: set[str] = set()
     pairs: set[tuple[str, str]] = set()
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            return set(), set()
-        status_idx = header.get("status")
-        url_idx = header.get("url")
-        company_idx = header.get("company")
-        role_idx = header.get("role")
-        if any(i is None for i in (status_idx, url_idx, company_idx, role_idx)):
-            return set(), set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if statuses is not None and row.status not in statuses:
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, url_idx, company_idx, role_idx):
-                continue
-            status = cells[status_idx].lower()
-            if statuses is not None and status not in statuses:
-                continue
-            # URL
-            url = cells[url_idx].strip().strip("<>")
-            if url.startswith("[") and "](" in url and url.endswith(")"):
-                url = url.split("](", 1)[1].rstrip(")")
-            normalized = normalize_url(url)
+            normalized = normalize_url(row.url)
             if normalized:
                 urls.add(normalized)
             # Company + Role pair (title normalized to fold regional/work-arrangement
             # suffixes like " - Remote" or "(remote)" so backfill can match the bare
             # tracker title against suffix-decorated digest variants of the same role).
-            company = cells[company_idx]
-            role = cells[role_idx]
+            company = row.company
+            role = row.role
             if company and role:
                 pairs.add((normalize_company(company), normalize_title(role)))
     except Exception as e:
@@ -316,25 +244,11 @@ def load_repeat_decline_pairs(
         return set()
     counts: dict[tuple[str, str], int] = {}
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            return set()
-        status_idx = header.get("status")
-        company_idx = header.get("company")
-        role_idx = header.get("role")
-        if any(i is None for i in (status_idx, company_idx, role_idx)):
-            return set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if row.status != "declined_anti_target":
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, company_idx, role_idx):
-                continue
-            if cells[status_idx].lower() != "declined_anti_target":
-                continue
-            company = cells[company_idx]
-            role = cells[role_idx]
+            company = row.company
+            role = row.role
             if not company or not role:
                 continue
             key = (normalize_company(company), normalize_title(role))

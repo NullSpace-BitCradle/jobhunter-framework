@@ -65,7 +65,13 @@ If WebFetch returns 403, an empty body, or obviously wrong content, **stop and a
 
 ## Step 3 - Duplicate check
 
-Before saving anything or spending tokens on the writer, scan the existing `<applications_file>` (skip this step if the file doesn't exist yet) for any row whose URL column matches the source URL. Compare using the canonical form - tracking parameters (`?utm_source=...`, `?trk=...`, `?refId=...`) vary between sessions and must not defeat the match. Use the command and single-quote escaping from Step 2 for both the incoming URL and each row's URL (strip markdown auto-link wrappers `<url>` and `[text](url)` first). Also match on exact `Company + Role` even if the URL differs, since the same role can be re-posted at a new URL.
+Before saving anything or spending tokens on the writer, run the tracker CLI's duplicate check (it reads `applications_file` from `config.yaml`; a missing tracker means no duplicates). Wrap each argument in single quotes, writing any `'` inside it as `'\''` - company and role come from the JD and are untrusted text:
+
+```bash
+cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" tracker.py dup-check '<url>' '<company>' '<role>' --json; }
+```
+
+It matches a row by canonical URL (tracking parameters and `<url>` / `[text](url)` wrappers don't defeat it) or by normalized `Company + Role`, since the same role can be re-posted at a new URL. Exit 0 means no duplicate; exit 1 means duplicates were found, listed with `section`, `status`, `date`, `notes` and `match` (`url` or `company+role`); exit 2 is an error to show the user. Do not scan the tracker by hand.
 
 If a duplicate is found, behavior depends on which section the existing row is in:
 
