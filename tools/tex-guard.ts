@@ -49,6 +49,10 @@ const blocked = new Set([
   "DeclareSymbolFont", "DeclareMathAlphabet", "SetSymbolFont", "DeclareTextSymbol",
   // text a reader cannot see, or that covers other text
   "phantom", "hphantom", "vphantom", "tiny", "fontsize", "colorbox", "fcolorbox", "pagecolor", "nopagecolor", "mathcolor",
+  // xcolor commands that define or redefine a colour the whitelist below trusts (cvblue is undefined in the
+  // resume template, so \providecolor{cvblue}{gray}{0.97} would make "cvblue" near-white), or shift every colour
+  "providecolor", "providecolorlet", "providecolorset", "definecolorset", "DefineNamedColor", "blendcolors", "maskcolors",
+  "preparecolor", "selectcolormodel", "XC@mcolor",
 ]);
 
 // Only after \begin{document}. The template's preamble defines its own macros and colours;
@@ -58,6 +62,8 @@ const bodyBlocked = new Set([
   "newenvironment", "renewenvironment", "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand",
   "DeclareDocumentCommand", "NewDocumentEnvironment", "RenewDocumentEnvironment", "NewCommandCopy", "RenewCommandCopy",
   "newcounter", "newcount", "newtoks", "newif", "newlength", "newsavebox", "newbox", "definecolor", "colorlet",
+  // box registers: \setbox0\hbox{Google} then \headingBf{\box0}{} would carry a claim the validator never reads
+  "setbox", "sbox", "savebox", "usebox", "box", "copy", "unhbox", "unhcopy", "unvbox", "unvcopy", "lrbox",
   "usepackage", "RequirePackage", "documentclass", "LoadClass", "AtBeginDocument", "AtEndDocument", "AtBeginShipout",
   "AtBeginShipoutNext", "AddToHook", "AtEndPreamble",
 ]);

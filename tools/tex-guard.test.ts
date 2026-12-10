@@ -124,6 +124,13 @@ test.each([
   [String.raw`\colorbox{white}{x}120`, "\\colorbox"],
   [String.raw`\fcolorbox{white}{white}{x}`, "\\fcolorbox"],
   [String.raw`\pagecolor{white}`, "\\pagecolor"],
+  // The advisor's near-white probes: the whitelist is only as good as the colour definitions behind it.
+  [String.raw`\providecolor{cvblue}{gray}{0.97}`, "\\providecolor"],
+  [String.raw`\providecolorlet{cvblue}{white}`, "\\providecolorlet"],
+  [String.raw`\definecolorset{gray}{}{}{cvblue,0.97}`, "\\definecolorset"],
+  [String.raw`\blendcolors{!3!white}\textcolor{black}{x}`, "\\blendcolors"],
+  [String.raw`\maskcolors[rgb]{1,1,1}`, "\\maskcolors"],
+  [String.raw`\selectcolormodel{gray}`, "\\selectcolormodel"],
   [String.raw`\phantom{x}120`, "\\phantom"],
   [String.raw`\hphantom{x}120`, "\\hphantom"],
   [String.raw`{\tiny x}120`, "\\tiny"],
@@ -170,6 +177,12 @@ test.each([
   [String.raw`\NewDocumentCommand{\x}{}{y}`, "\\NewDocumentCommand"],
   [String.raw`\definecolor{white2}{HTML}{FFFFFF}`, "\\definecolor"],
   [String.raw`\usepackage{accsupp}`, "\\usepackage"],
+  [String.raw`\setbox0\hbox{Google}\headingBf{\box0}{}`, "\\setbox"],
+  [String.raw`\headingBf{\box0}{}`, "\\box"],
+  [String.raw`\sbox{\b}{Google}\usebox{\b}`, "\\sbox"],
+  [String.raw`\usebox{\b}`, "\\usebox"],
+  [String.raw`\copy0`, "\\copy"],
+  [String.raw`\unhbox0`, "\\unhbox"],
   [String.raw`\AtBeginDocument{x}`, "\\AtBeginDocument"],
 ])("refuses %s in the body", (line, token) => {
   expect(findUnsafeTex(inBody(line)).map((f) => f.token)).toContain(token);

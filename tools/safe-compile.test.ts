@@ -797,6 +797,25 @@ compile("round 4: what the PDF shows is what was checked", () => {
     expect(b.result.ok).toBe(true);
   }, SLOW);
 
+  // Advisor probe: a tint of white is as invisible as white. cvblue is undefined in the resume template,
+  // so \providecolor defines it near-white and the guard's colour whitelist would accept \textcolor{cvblue}.
+  const nearWhite = "\\providecolor{cvblue}{gray}{0.97}";
+  const nearBullet = "Led a team of \\textcolor{cvblue}x120 nurses in a 32-bed";
+
+  test("near-white text, guard on: the colour definition and the preamble are refused", () => {
+    const b = build(inPreamble(nearWhite).replace("Led a 32-bed", nearBullet));
+    expect([b.result.ok, b.result.stage]).toEqual([false, "guard"]);
+    expect(b.text).toContain("\\providecolor");
+    noPdf(b);
+  }, SLOW);
+
+  test.each([false, true])("near-white text, guard off: the PDF scan refuses a 0.97 grey fill (built-in extractor: %p)", (builtinText) => {
+    const b = build(inPreamble(nearWhite).replace("Led a 32-bed", nearBullet), { guard: false, lockPreamble: false, builtinText });
+    expect([b.result.ok, b.result.stage]).toEqual([false, "pdf"]);
+    expect(b.text).toContain("text painted white or near white");
+    noPdf(b);
+  }, SLOW);
+
   // Finding 2. Round 3 let the stream keyword hide a JavaScript OpenAction (pdf.js ran it).
   const payload = "\\hypersetup{pdfstartview={},pdfpagemode={UseNone stream /OpenAction <</S/JavaScript/JS(app.alert(1))>> endstream /PageLayout /SinglePage}}";
 

@@ -563,7 +563,9 @@ export function extractPdfText(bytes: Buffer): TextResult {
 
 // ---------------------------------------------------------------- text hazards
 
-const WHITE = 0.99;
+// Every colour the templates paint with has a component below 0.7 (the lightest, accentLine, is
+// rgb 0.63 0.43 0.04), so any fill with all components at or above it is white or a tint of it.
+const LIGHT = 0.7;
 const MIN_POINTS = 4; // the smallest size pdfTeX's \tiny gives is 5pt; below 4pt nobody reads it
 // Operators that change the fill colour or alpha through something this scan does not model.
 const UNMODELLED = new Set(["gs", "sh", "cs", "sc", "scn"]);
@@ -572,8 +574,9 @@ const UNMODELLED = new Set(["gs", "sh", "cs", "sc", "scn"]);
  * Ways the text a PDF extractor returns can differ from what a reader sees.
  * Empty means none of them was found. Reasons are specific enough to show the user.
  *
- *  - text painted white (g, rg, k), drawn with a render mode other than fill, or smaller
- *    than 4pt: the reader does not see it, so the extractor's text is not the page's.
+ *  - text painted white or any light tint of it (g, rg, k; a 0.97 grey is as invisible as white),
+ *    drawn with a render mode other than fill, or smaller than 4pt:
+ *    the reader does not see it, so the extractor's text is not the page's.
  *    (A white letter glued to "120" extracts as "x120" and shows as "120".)
  *  - /ActualText: the PDF says what the text "really" is, and pdftotext believes it.
  *  - a Type3 font: its glyphs are drawings, so the text codes say nothing about the shapes.
@@ -645,8 +648,8 @@ export function scanTextHazards(bytes: Buffer): string[] {
 function contentStreamHazards(objNum: number, content: string): string[] {
   const found: string[] = [];
   const where = `object ${objNum}`;
-  interface GState { white: boolean; mode: number; ctm: number }
-  let gs: GState = { white: false, mode: 0, ctm: 1 };
+  interface GState { light: boolean; mode: number; ctm: number }
+  let gs: GState = { light: false, mode: 0, ctm: 1 };
   const stack: GState[] = [];
   let fontSize = 10;
   let tm = 1;
@@ -674,13 +677,13 @@ function contentStreamHazards(objNum: number, content: string): string[] {
       const sz = operands.find((x) => x.t === "num") as { v: number } | undefined;
       if (sz) fontSize = Math.abs(sz.v);
     } else if (op === "Tr") gs.mode = n(0);
-    else if (op === "g" && allNums()) gs.white = n(0) >= WHITE;
-    else if (op === "rg" && allNums() && operands.length === 3) gs.white = vals().every((v) => v >= WHITE);
-    else if (op === "k" && allNums() && operands.length === 4) gs.white = vals().every((v) => v <= 1 - WHITE);
+    else if (op === "g" && allNums()) gs.light = n(0) >= LIGHT;
+    else if (op === "rg" && allNums() && operands.length === 3) gs.light = vals().every((v) => v >= LIGHT);
+    else if (op === "k" && allNums() && operands.length === 4) gs.light = vals().every((v) => v <= 1 - LIGHT);
     else if (UNMODELLED.has(op)) found.push(`${where}: fill colour or transparency operator "${op}" is not modelled, so hidden text cannot be ruled out`);
     else if (op === "Tj" || op === "TJ" || op === "'" || op === '"') {
       const size = fontSize * tm * gs.ctm;
-      if (gs.white) found.push(`${where}: text painted white`);
+      if (gs.light) found.push(`${where}: text painted white or near white`);
       if (gs.mode !== 0) found.push(`${where}: text drawn with render mode ${gs.mode} (only 0, plain fill, is shown as written)`);
       if (size < MIN_POINTS) found.push(`${where}: text smaller than ${MIN_POINTS}pt (${size.toFixed(2)}pt)`);
     }

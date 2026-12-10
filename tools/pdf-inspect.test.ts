@@ -255,6 +255,10 @@ describe("scanTextHazards (Opus findings 1 and 5)", () => {
   test("plain black text is clean", () => {
     expect(scanTextHazards(textPdf("BT /F1 12 Tf 10 40 Td (Hello 120) Tj ET"))).toEqual([]);
     expect(scanTextHazards(textPdf("q 0 g BT /F1 12 Tf 10 40 Td (a) Tj ET Q 0.06 0.43 0.33 rg BT /F1 12 Tf (b) Tj ET"))).toEqual([]);
+    // The templates' colours: accentTitle and accentText 0e6e55, accentLine a16f0b, cvteal 008080, cvblue 304263.
+    for (const c of ["0.055 0.431 0.333 rg", "0.631 0.435 0.043 rg", "0 0.502 0.502 rg", "0.188 0.259 0.388 rg", "0.5 g", "1 0 0 rg"]) {
+      expect([c, scanTextHazards(textPdf(`${c} BT /F1 12 Tf (x) Tj ET`))]).toEqual([c, []]);
+    }
   });
 
   test.each([
@@ -262,6 +266,9 @@ describe("scanTextHazards (Opus findings 1 and 5)", () => {
     ["rgb 1 1 1", "1 1 1 rg"],
     ["rgb 0.995", "0.995 0.995 0.995 rg"],
     ["cmyk 0 0 0 0", "0 0 0 0 k"],
+    ["near white: gray 0.97 (advisor probe)", "0.97 g"],
+    ["near white: rgb 0.9", "0.9 0.9 0.9 rg"],
+    ["near white: cmyk 0.1", "0.1 0.1 0.1 0.1 k"],
   ])("text painted white (%s) is refused", (_, setColour) => {
     expect(hazards(`BT /F1 12 Tf 10 40 Td (x) Tj ET q ${setColour} BT /F1 12 Tf (x) Tj ET Q`)).toContain("text painted white");
   });
