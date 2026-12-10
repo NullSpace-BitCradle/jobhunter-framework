@@ -22,6 +22,8 @@ import migrate_tracker
 import tracker
 from tracker import COLUMNS, iter_tracker_rows
 
+from .lockhelp import hold_lock, release
+
 DISCOVERY = Path(__file__).resolve().parent.parent
 REPO = DISCOVERY.parent
 
@@ -243,7 +245,9 @@ class TestRowIds:
         assert _cli(env, "transition", r["id"], "applied", "--expect-version", r["version"]) == 2
         assert env["app"].read_text(encoding="utf-8") == before
         [r2] = _find(env, capsys)
-        assert r2["id"] == r["id"] and r2["version"] != r["version"]
+        # Round 3: an unmarked row's id is content-derived, so the hand edit
+        # changed the id as well as the version.
+        assert r2["version"] != r["version"]
         assert _cli(env, "transition", r2["id"], "applied", "--expect-version", r2["version"],
                     "--keep-files") == 0
 
@@ -360,30 +364,26 @@ class TestConcurrency:
         assert codes == [0] * n, [p.stderr.read() for p in procs]
         assert {r.status for r in iter_tracker_rows(env["app"])} == {"applied"}
 
+    # Round 3 replaced the pid/timestamp lock file with an OS lock, so these
+    # tests hold the lock from a real second process instead of writing a
+    # JSON lock file (there is no stale-lock breaking left to test).
     def test_live_lock_blocks_writer(self, env):
         [acme, _] = _two_queued(env)
-        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        holder = hold_lock(env["app"])
         try:
-            lock = Path(str(env["app"]) + ".lock")
-            lock.write_text(json.dumps({"pid": holder.pid, "host": tracker._hostname(),
-                                        "token": "other", "time": time.time()}), encoding="utf-8")
             before = env["app"].read_text(encoding="utf-8")
             assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied") == 2
             assert env["app"].read_text(encoding="utf-8") == before
-            assert lock.exists()
         finally:
-            holder.kill()
-            holder.wait()
+            release(holder)
 
-    def test_stale_lock_from_dead_process_is_broken(self, env):
+    def test_killed_holder_releases_the_lock(self, env):
         [acme, _] = _two_queued(env)
-        dead = subprocess.Popen([sys.executable, "-c", "pass"])
-        dead.wait()
-        lock = Path(str(env["app"]) + ".lock")
-        lock.write_text(json.dumps({"pid": dead.pid, "host": tracker._hostname(),
-                                    "token": "gone", "time": time.time()}), encoding="utf-8")
-        assert _cli(env, "--lock-timeout", "2", "transition", acme.id, "applied", "--keep-files") == 0
-        assert not lock.exists()
+        holder = hold_lock(env["app"])
+        holder.kill()
+        holder.wait()
+        assert _cli(env, "--lock-timeout", "5", "transition", acme.id, "applied", "--keep-files") == 0
+        assert Path(str(env["app"]) + ".lock").exists()  # the lock file is never deleted
 
     def test_unwritable_lock_dir_fails_within_timeout(self, env, monkeypatch):
         [acme, _] = _two_queued(env)
@@ -398,40 +398,38 @@ class TestConcurrency:
         start = time.monotonic()
         assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied") == 2
         assert time.monotonic() - start < 5
+        monkeypatch.setattr(os, "open", real_open)
+        assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied", "--keep-files") == 0
 
-    def test_unbreakable_stale_lock_fails_within_timeout(self, env, monkeypatch):
+    def test_malformed_lock_file_is_harmless(self, env):
         [acme, _] = _two_queued(env)
-        Path(str(env["app"]) + ".lock").write_text(json.dumps(
-            {"pid": 0, "host": tracker._hostname(), "token": "dead", "time": 0}), encoding="utf-8")
-
-        def no_rename(*a, **k):
-            raise PermissionError(13, "Access is denied")
-        monkeypatch.setattr(os, "rename", no_rename)
-        start = time.monotonic()
-        assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied", "--keep-files") == 2
-        assert time.monotonic() - start < 5
+        lock = Path(str(env["app"]) + ".lock")
+        lock.write_bytes(b"\xff")
+        os.utime(lock, (0, 0))
+        assert _cli(env, "--lock-timeout", "0.3", "transition", acme.id, "applied", "--keep-files") == 0
 
     def test_lock_is_released_after_error(self, env):
         [acme, _] = _two_queued(env)
         assert _cli(env, "transition", acme.id, "hired") == 2
-        assert not Path(str(env["app"]) + ".lock").exists()
+        probe = subprocess.run(
+            [sys.executable, "-c", "import sys, pathlib, tracker\n"
+             "with tracker.tracker_lock(pathlib.Path(sys.argv[1]), timeout=0): pass", str(env["app"])],
+            cwd=DISCOVERY, capture_output=True, text=True, timeout=60)
+        assert probe.returncode == 0, probe.stderr
 
     def test_stats_hook_skips_when_locked(self, env, monkeypatch):
         import update_tracker_stats as uts
         _two_queued(env)
         text = env["app"].read_text(encoding="utf-8")
-        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        holder = hold_lock(env["app"])
         try:
-            Path(str(env["app"]) + ".lock").write_text(json.dumps(
-                {"pid": holder.pid, "host": tracker._hostname(), "token": "o", "time": time.time()}),
-                encoding="utf-8")
             monkeypatch.setattr(uts, "TRACKER_PATH", env["app"])
+            monkeypatch.setattr(uts, "LOCK_TIMEOUT_SECONDS", 0.3)
             monkeypatch.setattr(sys, "argv", ["update_tracker_stats.py"])
             assert uts.main() == 0
             assert env["app"].read_text(encoding="utf-8") == text
         finally:
-            holder.kill()
-            holder.wait()
+            release(holder)
 
 
 # ---------------------------------------------------------------------------

@@ -58,20 +58,20 @@ Preview first, so the user sees exactly which files will be deleted:
 tracker.py transition <id> withdrew --expect-status queued --dry-run --json
 ```
 
-Show the `would-delete` and any `refused` or `shared` lines, and keep the `version` it prints. Then run it for real, bound to that version:
+Show the `would-delete` and any `refused` or `shared` lines, and keep the `version` and `plan` it prints. `plan` names the exact files the preview showed (path and file identity). Then run it for real, bound to both:
 
 ```bash
-tracker.py transition <id> withdrew --expect-status queued --expect-version <version> --note 'Declined <YYYY-MM-DD> via /decline: <reason>.'
+tracker.py transition <id> withdrew --expect-status queued --expect-version <version> --expect-plan <plan> --note 'Declined <YYYY-MM-DD> via /decline: <reason>.'
 ```
 
-If it refuses because the row changed since the preview, show the row again and ask before retrying. A lock error means another tracker command is running: wait and retry once.
+If it refuses because the row or the set of files changed since the preview (a companion file appeared, or a file was replaced), show the new preview and ask before retrying. A lock error means another tracker command is running: wait and retry once.
 
 The CLI, in one step:
 - sets Status `withdrew` and Last Update to today, and appends the note to Notes;
 - moves the row from `## Queued` to the top of `## Declined`;
 - deletes the files behind the row's `[resume]` and `[cover]` links, plus their `.pdf`/`.tex`/`.txt` companions, and drops those two links from Files. A link whose files were refused, are shared with another row, or failed stays in Files. The `[jd]` link and the JD file stay.
 
-**No half-done declines.** The files are first moved into `<output_dir>/.tracker-txn/`, then the tracker is saved, and only then are they removed. If the save fails, the files are put back and the row stays `queued` (exit 2, nothing changed). If the run is interrupted, the next tracker command finishes or undoes it.
+**No half-done declines.** The files are first moved into `<output_dir>/.tracker-txn/`, then the tracker is saved with a commit marker for that transaction, and only then are they removed. If the save fails, the files are put back and the row stays `queued` (exit 2, nothing changed). If the run is interrupted, the next tracker command reads the marker: present, it finishes the delete; absent, it puts the files back. A tracker command refuses to write while an interrupted transaction cannot be settled, and says which directory to check.
 
 **Delete containment.** The CLI deletes a file only when its resolved path is inside the configured `output_dir` and its extension is `.pdf`, `.tex` or `.txt`. Anything else (a link pointing outside `output_dir`, a `.md` file, a symlink or junction, a UNC or drive-relative path) is listed as `refused`, logged, and left on disk with its link. Never delete a refused file by hand; report it and let the user decide.
 
