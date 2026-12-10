@@ -1012,6 +1012,7 @@ class FileTxn:
         self.ops: list[dict] = ops or []
         self.evidence: list[dict] | None = evidence   # None: a round-3 journal (marker only)
         self.started = False                          # the journal has been written
+        self.done: int | None = None                  # renames this process performed (None: loaded)
         self.why = ""                                 # why reconcile() left it pending
 
     @property
@@ -1170,6 +1171,7 @@ class FileTxn:
             if refusal:
                 raise TrackerError(f"{refusal}; nothing changed")
         self._write_journal()
+        self.done = 0
         for op in self.ops:
             src, dst = Path(op["src"]), Path(op["dst"])
             reason = self._check_end(src, op, staged=False, must_exist=True)
@@ -1181,13 +1183,19 @@ class FileTxn:
                 raise TrackerError(f"{src} could not be {op['kind']}d: {reason}")
             dst.parent.mkdir(parents=True, exist_ok=True)
             _rename_noclobber(src, dst)
+            self.done += 1
 
     def rollback(self) -> bool:
         """Put every file back where it was. True if every file is accounted
         for at its original path (the journal is then removed); False leaves
-        the journal for recovery."""
+        the journal for recovery. An op this process never got to rename is
+        accounted for wherever its file is; after a crash nothing is known,
+        so every file must be found at one end."""
         ok = True
-        for op in reversed(self.ops):
+        for k in reversed(range(len(self.ops))):
+            op = self.ops[k]
+            if self.done is not None and k >= self.done:
+                continue  # never renamed by this process
             src, dst = Path(op["src"]), Path(op["dst"])
             if not os.path.lexists(dst):
                 if os.path.lexists(src):

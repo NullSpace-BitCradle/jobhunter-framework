@@ -172,6 +172,16 @@ class TestMissingMarker:
         assert all((p.parent / "applied" / p.name).exists() and not p.exists() for p in files)
         assert not _leftovers(env["out"]) and not _journals(env)
 
+    def test_stripped_marker_rolls_a_committed_delete_forward(self, env):
+        row, files = _queued_with_files(env)
+        _crash(env, "after", "transition", row.id, "withdrew")
+        _strip_marker(env)
+        assert _add(env, "Next") == 0
+        acme = _acme(env)
+        assert acme.section == "Declined" and "[resume]" not in acme.files
+        assert not any(p.exists() for p in files)
+        assert not _leftovers(env["out"]) and not _journals(env)
+
     def test_stripped_marker_and_edited_row_blocks(self, env, capsys):
         row, files = _queued_with_files(env)
         _crash(env, "after", "transition", row.id, "applied")
@@ -254,6 +264,24 @@ class TestCanonicalJournal:
         assert Path(data["output_dir"]).is_absolute() and Path(data["tracker"]).is_absolute()
         assert all(Path(op["src"]).is_absolute() and Path(op["dst"]).is_absolute() for op in data["ops"])
 
+    def test_source_gone_before_staging_does_not_wedge(self, env, monkeypatch):
+        # coverage (no regression from F5): this process knows the rename
+        # never ran, so the missing file is not the transaction's doing.
+        row, files = _queued_with_files(env)
+        real = tracker.FileTxn.execute
+
+        def vanish_then_execute(self):
+            files[0].unlink()
+            return real(self)
+        monkeypatch.setattr(tracker.FileTxn, "execute", vanish_then_execute)
+        before = _read(env)
+        assert _cli(env, "transition", row.id, "withdrew") == 2
+        monkeypatch.setattr(tracker.FileTxn, "execute", real)
+        assert _read(env) == before
+        assert all(p.exists() for p in files[1:])
+        assert not _leftovers(env["out"]) and not _journals(env)
+        assert _add(env, "Next") == 0
+
     def test_unaccounted_file_keeps_the_journal(self, env, capsys):
         row, files = _queued_with_files(env)
         _crash(env, "before", "transition", row.id, "withdrew")
@@ -290,6 +318,22 @@ class TestMigrationKeepsFiles:
         out = capsys.readouterr().out
         assert "--delete-declined-files" in out and "Resume.pdf" in out
         assert resume.exists()
+
+    def test_failed_migration_save_restores_the_deletes(self, env, monkeypatch):
+        resume, _ = self._flat(env)
+        before = _read(env)
+        real = tracker.fsutil.atomic_write_text
+
+        def fail_tracker(path, text):
+            if Path(path) == env["app"].resolve():
+                raise OSError("disk full")
+            return real(path, text)
+        monkeypatch.setattr(tracker.fsutil, "atomic_write_text", fail_tracker)
+        assert _migrate(env, "--apply", "--delete-declined-files") == 2
+        monkeypatch.setattr(tracker.fsutil, "atomic_write_text", real)
+        assert _read(env) == before
+        assert resume.exists()
+        assert not _leftovers(env["out"]) and not _journals(env)
 
     def test_flag_authorizes_the_legacy_delete(self, env):
         resume, _ = self._flat(env)
