@@ -57,6 +57,8 @@ _ATS_HOSTS: list[tuple[str, str, re.Pattern]] = [
     ("jobs.ashbyhq.com", "ashby", _SLUG_PATH),
     # SmartRecruiters
     ("api.smartrecruiters.com", "smartrecruiters", re.compile(r"/v\d+/companies/([^/]+)")),
+    # The apply redirect carries the company after /oneclick-ui/company/.
+    ("jobs.smartrecruiters.com", "smartrecruiters", re.compile(r"/oneclick-ui/company/([^/]+)")),
     ("jobs.smartrecruiters.com", "smartrecruiters", _SLUG_PATH),
     ("careers.smartrecruiters.com", "smartrecruiters", _SLUG_PATH),
     # Workable: the widget API path first, then apply.workable.com/<slug>/...
@@ -67,7 +69,22 @@ _ATS_HOSTS: list[tuple[str, str, re.Pattern]] = [
 
 # Slugs that look like path segments of the ATS itself, not company slugs.
 # Filter these out to avoid false positives. Compared case-insensitively.
-_SLUG_FALSE_POSITIVES = {"embed", "v1", "v2", "api", "boards", "jobs", "postings", "j"}
+_SLUG_FALSE_POSITIVES = {
+    "embed", "api", "boards", "jobs", "postings", "j",
+    # ATS UI / auth / static paths that sit where a slug would
+    "oneclick-ui", "signin", "sign-in", "login", "logout", "signup", "oauth",
+    "static", "assets",
+}
+
+# API version segments (v0, v1, v3, ...) are never company slugs.
+_VERSION_SEGMENT = re.compile(r"v\d+", re.IGNORECASE)
+
+# Dotted slugs are real ("cal.com"), but a trailing file extension means a
+# static asset at the host root (embed.js, robots.txt, sitemap.xml).
+_ASSET_EXTENSIONS = frozenset({
+    "js", "mjs", "css", "map", "ico", "txt", "xml", "html", "htm", "json",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "webmanifest", "woff", "woff2", "ttf", "pdf",
+})
 
 # Greenhouse embed URLs carry the board in the query: /embed/job_app?for=<slug>
 _GREENHOUSE_EMBED_HOSTS = frozenset({
@@ -93,6 +110,8 @@ def _is_slug_candidate(slug: str) -> bool:
     low = slug.lower()
     return (
         low not in _SLUG_FALSE_POSITIVES
+        and _VERSION_SEGMENT.fullmatch(low) is None
+        and not ("." in low and low.rsplit(".", 1)[-1] in _ASSET_EXTENSIONS)
         and is_safe_ats_id(slug)
     )
 

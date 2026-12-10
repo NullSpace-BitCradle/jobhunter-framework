@@ -30,6 +30,22 @@ _DESCRIPTION_SECTIONS = ("companyDescription", "jobDescription", "qualifications
 _RETRYABLE_DETAIL_STATUS = frozenset({403, 408, *RETRYABLE_STATUS})
 
 
+# The sections that describe the ROLE. `companyDescription` is boilerplate
+# ("About Acme"), so a jobAd carrying only that has not given us the part the
+# clearance / certification filters read.
+_ROLE_SECTIONS = ("jobDescription", "qualifications", "additionalInformation")
+
+
+def _has_role_section(job_ad: object) -> bool:
+    sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
+    if not isinstance(sections, dict):
+        return False
+    return any(
+        isinstance(sections.get(key), dict) and bool(sections[key].get("text"))
+        for key in _ROLE_SECTIONS
+    )
+
+
 def _description_from_job_ad(job_ad: dict) -> str:
     """Plain text of every description-bearing jobAd section."""
     sections = job_ad.get("sections") if isinstance(job_ad, dict) else None
@@ -130,8 +146,15 @@ class SmartRecruitersScraper(Scraper):
             # filters (one extra request per such job, not per posting).
             # A missing, empty (`"jobAd": {}`) or section-less jobAd gives no text
             # either, so the flag follows the description, not the key.
-            description = _description_from_job_ad(j.get("jobAd"))
-            raw = j if description else {**j, "description_pending": True}
+            # A jobAd with only `companyDescription` ("About Acme") has not given
+            # us the role text the filters read: treat it as no description so
+            # main fetches the detail page.
+            if _has_role_section(j.get("jobAd")):
+                description = _description_from_job_ad(j.get("jobAd"))
+                raw = j
+            else:
+                description = ""
+                raw = {**j, "description_pending": True}
 
             remote: Optional[bool] = location_obj.get("remote") if isinstance(location_obj.get("remote"), bool) else None
             if remote is None and "remote" in location.lower():
