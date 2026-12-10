@@ -40,10 +40,10 @@ If `config.yaml` is missing, warn the user and fall back to the repository root 
 
 The user's input is one of:
 
-**A URL** - before WebFetch, check the board-descriptions cache at `<discovery.state_file parent>/board-descriptions.json` (default: `~/JobHunt/discovery/state/board-descriptions.json`). `/discover` persists JD bodies here for every LinkedIn / Indeed / Glassdoor posting it pulls via JobSpy. Compare the submitted URL's canonical form against cache keys. To canonicalize, run:
+**A URL** - before WebFetch, check the board-descriptions cache at `<discovery.state_file parent>/board-descriptions.json` (default: `~/JobHunt/discovery/state/board-descriptions.json`). `/discover` persists JD bodies here for every LinkedIn / Indeed / Glassdoor posting it pulls via JobSpy. Compare the submitted URL's canonical form against cache keys. To canonicalize, put the URL in Bash single quotes, replacing each literal apostrophe within the URL with `'\''`.
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" main.py --normalize-url "<url>"; }
+cd "$(git rev-parse --show-toplevel)/discovery" && { PY=venv/bin/python; [ -x "$PY" ] || PY=venv/Scripts/python.exe; "$PY" main.py --normalize-url='<url>'; }
 ```
 
 If the normalized URL has a cache hit, use the cached `description`, `company`, `title`, `location`, and `posted_at` fields directly instead of WebFetch. This avoids LinkedIn 403s and rate limits on URLs the scanner has already fetched. Cached entries are pruned after 60 days, so very old digest URLs will still require WebFetch. Only fall back to WebFetch if the cache misses.
@@ -65,7 +65,7 @@ If WebFetch returns 403, an empty body, or obviously wrong content, **stop and a
 
 ## Step 3 - Duplicate check
 
-Before saving anything or spending tokens on the writer, scan the existing `<applications_file>` (skip this step if the file doesn't exist yet) for any row whose URL column matches the source URL. Compare using the canonical form - tracking parameters (`?utm_source=...`, `?trk=...`, `?refId=...`) vary between sessions and must not defeat the match. Canonicalize with `python main.py --normalize-url "<url>"` as in Step 2, for both the incoming URL and each row's URL (strip markdown auto-link wrappers `<url>` and `[text](url)` first). Also match on exact `Company + Role` even if the URL differs, since the same role can be re-posted at a new URL.
+Before saving anything or spending tokens on the writer, scan the existing `<applications_file>` (skip this step if the file doesn't exist yet) for any row whose URL column matches the source URL. Compare using the canonical form - tracking parameters (`?utm_source=...`, `?trk=...`, `?refId=...`) vary between sessions and must not defeat the match. Use the command and single-quote escaping from Step 2 for both the incoming URL and each row's URL (strip markdown auto-link wrappers `<url>` and `[text](url)` first). Also match on exact `Company + Role` even if the URL differs, since the same role can be re-posted at a new URL.
 
 If a duplicate is found, behavior depends on which section the existing row is in:
 
@@ -120,25 +120,29 @@ The writer ends with a `STATUS:` block. Act on it:
 
 ## Step 6 - Compile, validate, export (gate)
 
-Run each command from the repository root and judge it by its exit code, not by any agent's description of it. For each `.tex` file the writer produced (`<base>` is its name without `.tex`):
+Run the commands from the repository root and use their exit codes to decide whether to continue. Check both generated `.tex` files in step 1. In the compile and cleanup commands, `<base>` is the filename without `.tex`.
 
-1. **Compile** twice (for cross-references), non-interactively so an error can't hang the run. Delete the previous PDF first, so a failed compile in a fix round can't leave an old PDF that no longer matches the `.tex`:
+1. **Check TeX before compiling.** Run the guard on both files, including every revision. Stop and report any nonzero result before running `pdflatex`.
    ```bash
-   cd "<output_dir>" && rm -f "<base>.pdf" && pdflatex -interaction=nonstopmode -halt-on-error "<base>.tex" && pdflatex -interaction=nonstopmode -halt-on-error "<base>.tex"
+   bun tools/tex-guard.ts "<output_dir>/<resume base>.tex" "<output_dir>/<cover base>.tex"
    ```
-   It compiled when that command exits 0 and `<base>.pdf` exists and is not empty; don't go looking for packages then. Otherwise read the `!` lines in `<base>.log`. A missing package: tell the user which one and how to install it (`tlmgr install <package>`, or the MiKTeX console on Windows) and stop. A LaTeX error in the body: send the error lines to the writer as findings (step 3 below).
-2. **Clean up** the auxiliary files for that file only:
+2. **Compile** twice (for cross-references), non-interactively so an error can't hang the run. Delete the previous PDF first, so a failed compile in a fix round can't leave an old PDF that no longer matches the `.tex`:
+   ```bash
+   (cd "<output_dir>" && rm -f "<base>.pdf" && pdflatex -no-shell-escape -interaction=nonstopmode -halt-on-error "<base>.tex" && pdflatex -no-shell-escape -interaction=nonstopmode -halt-on-error "<base>.tex")
+   ```
+   It compiled when that command exits 0 and `<base>.pdf` exists and is not empty; don't go looking for packages then. Otherwise read the `!` lines in `<base>.log`. A missing package: tell the user which one and how to install it (`tlmgr install <package>`, or the MiKTeX console on Windows) and stop. A LaTeX error in the body: send the error lines to the writer as findings (step 4 below).
+3. **Clean up** the auxiliary files for that file only:
    ```bash
    rm -f "<output_dir>/<base>".{aux,log,out,toc,fls,fdb_latexmk}
    ```
-3. **Validate.** The resume is checked against the MCD alone; the cover letter may also cite the JD:
+4. **Validate.** The resume is checked against the MCD alone; the cover letter may also cite the JD:
    ```bash
    bun tools/validate.ts "<output_dir>/<resume base>.tex" "<mcd_path>"
    bun tools/validate.ts "<output_dir>/<cover base>.tex" "<mcd_path>" "<jd_path>"
    ```
-   Exit 0 prints `PASS`. Exit 1 prints `FAIL` and one finding per unsupported claim: invoke the writer again with the same paths plus the findings verbatim and the instruction to fix only those claims, then recompile (step 1, which deletes the old PDF) and revalidate. Allow at most 3 fix rounds. Exit 2 means the validator could not read its input; show the message and stop.
+   Exit 0 prints `PASS`. Exit 1 prints `FAIL` and one finding per unsupported claim: invoke the writer again with the same paths plus the findings verbatim and the instruction to fix only those claims, then restart at the TeX guard in step 1. Allow at most 3 fix rounds. Exit 2 means the validator could not read its input; show the message and stop.
    **Never edit the MCD, and never add the JD as a source for the resume, to make validation pass.** If the files still fail after 3 rounds, stop: leave them in place for the user to inspect, do not log a `queued` row, and report the remaining findings.
-4. **Export** plain text once both files pass, then check the resume export too:
+5. **Export** plain text once both files pass, then check the resume export too:
    ```bash
    bun tools/export-text.ts "<output_dir>/<resume base>.tex"
    bun tools/export-text.ts "<output_dir>/<cover base>.tex"
