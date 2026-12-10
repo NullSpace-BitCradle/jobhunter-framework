@@ -76,7 +76,10 @@ def _touch(path: Path, text: str = "x") -> Path:
 
 def _leftovers(out: Path) -> list[Path]:
     """Anything a file transaction left behind (staging dirs, journals)."""
-    return [p for p in out.rglob("*") if ".tracker-txn" in p.parts and p.is_file()]
+    # Round 4: journals live in the tracker-scoped <tracker>.txn/ (the
+    # tracker sits in out.parent here).
+    return ([p for p in out.rglob("*") if ".tracker-txn" in p.parts and p.is_file()]
+            + [p for p in out.parent.glob("*.txn/*") if p.is_file()])
 
 
 # ---------------------------------------------------------------------------

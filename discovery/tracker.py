@@ -31,9 +31,12 @@ CLI (run from discovery/, with the venv's python):
 
 Tables follow GFM: outer pipes are optional on every line. A row with a
 leading `|` belongs to the tracker table above it even after a blank line; a
-row without one must follow its table directly. Every writer refuses while any
-line looks like an application row but is not read as one (scan_lines), so a
-row is never dropped or skipped unseen.
+row without one must follow its table directly. Fenced code blocks are never
+read as rows or tables, and rows are inserted only into tables the scanner
+reads. Every writer refuses while any line looks like an application row but
+is not read as one (scan_lines), including a row under a tracker-like header
+whose Status or URL column was renamed, so a row is never dropped or skipped
+unseen. Every edit is read back before any file is touched.
 
 Row ids are persisted in the row as a hidden `<!-- id:XXXXXXXX -->` marker at
 the end of the Notes cell (stripped from `notes` on read). An unmarked row's
@@ -61,15 +64,20 @@ File side effects of `transition` follow the retention rule:
   * Any move into Declined deletes the resume and cover letter files and drops
     their links. A group that is refused, shared or fails keeps its link. The
     [jd] link and the JD file are never touched.
-File operations are a transaction: deletes are first staged into
-`<output_dir>/.tracker-txn/<txn>/` (with a journal), moves are recorded there,
-then the tracker is saved carrying a `<!-- tracker-txn: <txn> -->` line in the
-same atomic write, and only then are staged files removed. Whether that line
-reached the disk decides every recovery: present, the transaction is finished;
-absent, every file is put back. Recovery runs under the lock at the start of
-every write (migrate_tracker included), re-validates every journal path and
-file identity before touching it, and the write refuses while any transaction
-is left unsettled.
+File operations are a transaction: a journal is written to the
+tracker-scoped `<tracker>.txn/<txn>.json` (canonical paths, the output_dir,
+and each changed row's before/after section, status and Files), deletes are
+staged into `<output_dir>/.tracker-txn/<txn>/`, then the tracker is saved
+carrying a `<!-- tracker-txn: <txn> -->` line in the same atomic write, and
+only then are staged files removed and the journal last. Recovery: the marker
+naming the transaction means finished; without it, rows all in their after
+state mean finished, all in their before state mean every file is put back,
+and anything else blocks without guessing. A journal is removed only when
+every file it lists is accounted for. Recovery runs under the lock at the
+start of every write (migrate_tracker included), whatever --output-dir the
+write was given (a journal recorded for another output_dir blocks, naming
+it), re-validates every journal path and file identity before touching it,
+and the write refuses while any transaction is left unsettled.
 Every move or delete is contained: the path is refused lexically if it is UNC,
 device or drive-relative or has `:` in any component, then resolved (symlinks,
 junctions and 8.3 aliases expand) and the resolved path must sit inside the
@@ -535,29 +543,30 @@ def _make_row(i: int, section: str | None, names: list[str], line: str, cells: l
                       header=list(names), persisted=bool(m), values=values)
 
 
-def scan_lines(lines: list[str]) -> tuple[list[TrackerRow], list[str]]:
-    """Parse every tracker row in `lines` and account for every table line.
+@dataclass(frozen=True)
+class TableLoc:
+    """Where one tracker table sits: its `## Section`, the line index of its
+    separator and its lowercased header. Rows are inserted at `sep + 1`."""
+    section: str | None
+    sep: int
+    names: tuple[str, ...]
 
-    A tracker table is a markdown table whose header has both a Status and a
-    URL column. A table whose header has neither is someone else's table (the
-    preamble's routing table): its lines yield no rows and are no problem. Rows
-    carry the `## Section` they sit under, or None when there is no heading.
-    Outer pipes are optional on the header, the separator and the rows. A row
-    that starts with `|` belongs to the table above it even after a blank line
-    or stray text (as hand-edited trackers have it); a row without the leading
-    pipe must follow the table directly, as in GFM.
 
-    Returns (rows, problems). A problem is a line that looks like an
-    application row (5+ cells, or a cell that is a status) but is not read as
-    one. Writers refuse while there are problems, so no row is ever dropped or
-    ignored without the user seeing it.
-    """
+# A foreign table whose header shares this many column names with the tracker
+# header is a damaged tracker table (a renamed Status or URL column), not
+# someone else's table.
+_TRACKER_LIKE_OVERLAP = 2
+
+
+def _scan(lines: list[str]) -> tuple[list[TrackerRow], list[str], list[TableLoc]]:
     rows: list[TrackerRow] = []
     problems: list[str] = []
+    tables: list[TableLoc] = []
     section: str | None = None
     names: list[str] | None = None   # the current table's header, if a tracker table
     in_table = False                  # a table header has been seen in this section
     foreign = False                   # ...and it is not an applications table
+    tracker_like = False              # ...but its header looks like a damaged tracker header
     contiguous = False                # the previous line belongs to a table
     fence: str | None = None
     i, n = 0, len(lines)
@@ -588,8 +597,13 @@ def scan_lines(lines: list[str]) -> tuple[list[TrackerRow], list[str]]:
         if i + 1 < n and is_separator(lines[i + 1]):
             # A table starts with a header line followed by a separator line.
             head = split_row(line)
+            lowered = {c.lower() for c in head}
             names = _header_names(head)
-            foreign = names is None and not {"status", "url"} & {c.lower() for c in head}
+            foreign = names is None and not {"status", "url"} & lowered
+            tracker_like = foreign and (section in SECTIONS
+                                        or len(lowered & set(DEFAULT_HEADER)) >= _TRACKER_LIKE_OVERLAP)
+            if names is not None:
+                tables.append(TableLoc(section, i + 1, tuple(names)))
             in_table = contiguous = True
             i += 2
             continue
@@ -601,15 +615,49 @@ def scan_lines(lines: list[str]) -> tuple[list[TrackerRow], list[str]]:
         if belongs and names is not None:
             rows.append(_make_row(i, section, names, line, cells))
             contiguous = True
-        elif belongs and foreign and contiguous:
+        elif belongs and foreign and contiguous and not (tracker_like and _row_like(cells)):
             pass  # a line of someone else's table
+        elif belongs and foreign and contiguous:
+            problems.append(f"line {i + 1}: a row under a table header without both a Status and a URL "
+                            f"column (renamed?), so the tracker cannot read it: {line.strip()[:120]}")
         elif _row_like(cells):
             problems.append(f"line {i + 1}: a row the tracker cannot read (no tracker table header "
                             f"above it, or cut off from its table by a blank line without a "
                             f"leading `|`): {line.strip()[:120]}")
         i += 1
     _assign_ids(rows)
+    return rows, problems, tables
+
+
+def scan_lines(lines: list[str]) -> tuple[list[TrackerRow], list[str]]:
+    """Parse every tracker row in `lines` and account for every table line.
+
+    A tracker table is a markdown table whose header has both a Status and a
+    URL column. A table whose header has neither is someone else's table (the
+    preamble's routing table): its lines yield no rows and are no problem,
+    unless the table sits under a tracker section or its header shares two or
+    more column names with the tracker header (a renamed Status or URL
+    column), in which case its application-shaped rows are problems. Lines
+    inside fenced code blocks are never rows or tables. Rows carry the
+    `## Section` they sit under, or None when there is no heading.
+    Outer pipes are optional on the header, the separator and the rows. A row
+    that starts with `|` belongs to the table above it even after a blank line
+    or stray text (as hand-edited trackers have it); a row without the leading
+    pipe must follow the table directly, as in GFM.
+
+    Returns (rows, problems). A problem is a line that looks like an
+    application row (5+ cells, or a cell that is a status) but is not read as
+    one. Writers refuse while there are problems, so no row is ever dropped or
+    ignored without the user seeing it.
+    """
+    rows, problems, _ = _scan(lines)
     return rows, problems
+
+
+def scan_tables(lines: list[str]) -> list[TableLoc]:
+    """Every tracker table the row scanner reads, in file order (fenced
+    examples excluded). Writers insert rows only at these locations."""
+    return _scan(lines)[2]
 
 
 def _parse_lines(lines: list[str]) -> list[TrackerRow]:
@@ -864,7 +912,26 @@ def to_tilde(p: Path) -> str:
 # ---------------------------------------------------------------------------
 
 TXN_DIRNAME = ".tracker-txn"
-JOURNAL_NAME = "journal.json"
+JOURNAL_NAME = "journal.json"          # round-3 journals: <output_dir>/.tracker-txn/<txn>/journal.json
+JOURNAL_VERSION = 2
+_TXN_ID_RE = re.compile(r"^[0-9]+-[0-9a-f]+$")
+
+
+def canonical(p: Path | str) -> Path:
+    """Absolute, `~`-expanded and (where possible) resolved form of a path,
+    so a journal never depends on the working directory it was written from."""
+    p = Path(os.path.expanduser(str(p)))
+    try:
+        return p.resolve()
+    except OSError:
+        return Path(os.path.abspath(p))
+
+
+def journal_dir_for(tracker_path: Path) -> Path:
+    """The tracker-scoped directory that holds pending transactions' journals
+    (`<tracker>.txn/`), whatever output_dir each one used."""
+    t = canonical(tracker_path)
+    return t.with_name(t.name + ".txn")
 
 
 def file_identity(path: Path) -> list[int]:
@@ -873,46 +940,83 @@ def file_identity(path: Path) -> list[int]:
     return [st.st_ino, st.st_size, st.st_mtime_ns]
 
 
-def _txn_base_refusal(output_dir: Path) -> str | None:
-    """Why `<output_dir>/.tracker-txn` must not be used (a link, or outside
-    output_dir), or None."""
-    base = output_dir / TXN_DIRNAME
+def _dir_refusal(d: Path, parent: Path) -> str | None:
+    """Why directory `d` (meant to sit directly in `parent`) must not be used
+    (a link, or resolving elsewhere), or None."""
     try:
-        if _is_link_or_reparse(os.lstat(base)):
-            return f"{base} is a symlink or reparse point"
+        if _is_link_or_reparse(os.lstat(d)):
+            return f"{d} is a symlink or reparse point"
     except FileNotFoundError:
         return None
     except OSError as e:
-        return f"cannot stat {base}: {e}"
+        return f"cannot stat {d}: {e}"
     try:
-        if base.resolve().parent != output_dir.resolve():
-            return f"{base} resolves outside output_dir"
+        if d.resolve().parent != parent.resolve():
+            return f"{d} resolves outside {parent}"
     except OSError as e:
-        return f"cannot resolve {base}: {e}"
+        return f"cannot resolve {d}: {e}"
     return None
+
+
+def _txn_base_refusal(output_dir: Path) -> str | None:
+    """Why `<output_dir>/.tracker-txn` must not be used, or None."""
+    return _dir_refusal(output_dir / TXN_DIRNAME, output_dir)
+
+
+def row_evidence(row: TrackerRow) -> list[str]:
+    """What a file transaction changes about a row: its section, status and
+    Files cell. Journaled before and after, so recovery can tell from the
+    tracker itself which side of the commit it is on."""
+    return [row.section or "", canonical_status(row.status), row.files]
+
+
+def evidence_for(before: list[TrackerRow], after: list[TrackerRow], ids: Iterable[str]) -> list[dict]:
+    def one(rows: list[TrackerRow], rid: str) -> list[str]:
+        hits = [r for r in rows if r.id == rid]
+        if len(hits) != 1:
+            raise TrackerError(f"row {rid} is not exactly one row; nothing changed")
+        return row_evidence(hits[0])
+    return [{"id": rid, "pre": one(before, rid), "post": one(after, rid)} for rid in ids]
 
 
 class FileTxn:
     """Reversible file operations committed together with one tracker save.
 
     `delete` ops rename the file into `<output_dir>/.tracker-txn/<id>/` (same
-    volume); `move` ops rename it to its destination. The journal is written
-    before the first rename. The commit is the tracker save itself: it carries
-    a `<!-- tracker-txn: <id> -->` line (with_commit_marker) in the same atomic
-    write as the row change. reconcile() reads the tracker on disk and rolls
-    forward (removes staged deletes) when the marker names this transaction,
-    and rolls back (puts every file back) when it does not. Every path in a
-    journal is re-validated before it is touched, and every file's identity
-    (inode, size, mtime) is checked against the one planned.
+    volume); `move` ops rename it to its destination. The journal lives next
+    to the tracker, in `<tracker>.txn/<id>.json` (journal_dir_for), so every
+    writer of that tracker finds it whatever output_dir it was given. It holds
+    canonical (absolute, resolved) paths, the output_dir, and the before/after
+    evidence of every row the transaction changes, and is written before the
+    first rename and removed last.
+
+    The commit is the tracker save itself: it carries a
+    `<!-- tracker-txn: <id> -->` line (with_commit_marker) in the same atomic
+    write as the row change. reconcile() settles against the tracker on disk:
+    the marker naming this transaction means committed (roll forward). With
+    no such marker the rows decide: every row in its after state means
+    committed, every row in its before state means not committed (put every
+    file back), anything else is ambiguous and blocks, never a guess. Every
+    path in a journal is re-validated before it is touched, and every file's
+    identity (inode, size, mtime) is checked against the one planned.
     """
 
     def __init__(self, output_dir: Path, tracker_path: Path, *, txn_id: str | None = None,
-                 ops: list[dict] | None = None):
-        self.output_dir = output_dir
-        self.tracker_path = tracker_path
+                 ops: list[dict] | None = None, evidence: list[dict] | None = None,
+                 journal_path: Path | None = None):
+        self.output_dir = canonical(output_dir)
+        self.tracker_path = canonical(tracker_path)
         self.id = txn_id or f"{int(time.time())}-{secrets.token_hex(4)}"
-        self.dir = output_dir / TXN_DIRNAME / self.id
+        self.dir = self.output_dir / TXN_DIRNAME / self.id
+        self.journal_path = journal_path or journal_dir_for(self.tracker_path) / f"{self.id}.json"
         self.ops: list[dict] = ops or []
+        self.evidence: list[dict] | None = evidence   # None: a round-3 journal (marker only)
+        self.started = False                          # the journal has been written
+        self.why = ""                                 # why reconcile() left it pending
+
+    @property
+    def legacy(self) -> bool:
+        return self.journal_path.name == JOURNAL_NAME
 
     # -- planning ----------------------------------------------------------
     def _planned(self, src: Path) -> bool:
@@ -921,13 +1025,13 @@ class FileTxn:
     def add_delete(self, src: Path) -> None:
         """Plan a delete of `src` (already resolved and contained)."""
         if not self._planned(src):
-            self.ops.append({"kind": "delete", "src": str(src),
+            self.ops.append({"kind": "delete", "src": str(canonical(src)),
                              "dst": str(self.dir / f"{len(self.ops)}-{src.name}"),
                              "ident": file_identity(src)})
 
     def add_move(self, src: Path, dst: Path) -> None:
         if not self._planned(src):
-            self.ops.append({"kind": "move", "src": str(src), "dst": str(dst),
+            self.ops.append({"kind": "move", "src": str(canonical(src)), "dst": str(canonical(dst)),
                              "ident": file_identity(src)})
 
     def plan_key(self) -> list:
@@ -939,25 +1043,85 @@ class FileTxn:
 
     # -- journal -----------------------------------------------------------
     @classmethod
-    def load(cls, txn_dir: Path, output_dir: Path) -> "FileTxn":
-        data = json.loads((txn_dir / JOURNAL_NAME).read_text(encoding="utf-8"))
-        if data["txn"] != txn_dir.name:
-            raise ValueError(f"journal names transaction {data['txn']!r}, not {txn_dir.name!r}")
+    def load(cls, journal: Path) -> "FileTxn":
+        """Read a journal: `<tracker>.txn/<id>.json`, or a round-3
+        `<output_dir>/.tracker-txn/<id>/journal.json`. Raises ValueError (or
+        KeyError/TypeError) on anything malformed, including a relative path:
+        a journal whose paths depend on a working directory cannot say where
+        its files are."""
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        txn = str(data["txn"])
+        if not _TXN_ID_RE.match(txn):
+            raise ValueError(f"bad transaction id {txn!r}")
+        legacy = journal.name == JOURNAL_NAME
+        if legacy:
+            if txn != journal.parent.name:
+                raise ValueError(f"journal names transaction {txn!r}, not {journal.parent.name!r}")
+            output_dir = journal.parent.parent.parent
+            evidence = None
+        else:
+            if txn != journal.stem:
+                raise ValueError(f"journal names transaction {txn!r}, not {journal.stem!r}")
+            if data.get("version") != JOURNAL_VERSION:
+                raise ValueError(f"unknown journal version {data.get('version')!r}")
+            output_dir = Path(str(data["output_dir"]))
+            evidence = list(data["evidence"])
+            for ev in evidence:
+                if not (isinstance(ev["id"], str) and isinstance(ev["pre"], list)
+                        and isinstance(ev["post"], list)):
+                    raise ValueError(f"bad evidence {ev!r}")
+        tracker_path = Path(str(data["tracker"]))
         ops = list(data["ops"])
         for op in ops:
             if op["kind"] not in ("delete", "move") or not isinstance(op["ident"], list):
                 raise ValueError(f"bad op {op!r}")
-            str(op["src"]), str(op["dst"])
-        return cls(output_dir, Path(data["tracker"]), txn_id=data["txn"], ops=ops)
+            for end in (op["src"], op["dst"]):
+                if not Path(str(end)).is_absolute():
+                    raise ValueError(f"relative path {end!r} in journal")
+        for p in (output_dir, tracker_path):
+            if not p.is_absolute():
+                raise ValueError(f"relative path {str(p)!r} in journal")
+        txn_obj = cls(output_dir, tracker_path, txn_id=txn, ops=ops, evidence=evidence,
+                      journal_path=journal)
+        txn_obj.started = True
+        return txn_obj
+
+    def _write_journal(self) -> None:
+        reg = self.journal_path.parent
+        refusal = _dir_refusal(reg, self.tracker_path.parent)
+        if refusal:
+            raise TrackerError(f"{refusal}; nothing changed")
+        others = [p for p in reg.glob("*.json") if p.name != self.journal_path.name] if reg.is_dir() else []
+        if others:
+            raise TrackerError("another file transaction on this tracker is pending ("
+                               + ", ".join(str(p) for p in others)
+                               + "); nothing changed. Run any tracker write to settle it first.")
+        reg.mkdir(parents=True, exist_ok=True)
+        fsutil.atomic_write_json(self.journal_path, {
+            "version": JOURNAL_VERSION, "txn": self.id, "tracker": str(self.tracker_path),
+            "output_dir": str(self.output_dir), "ops": self.ops, "evidence": self.evidence or []})
+        self.started = True
 
     def _cleanup(self) -> None:
-        try:
-            (self.dir / JOURNAL_NAME).unlink()
-        except FileNotFoundError:
-            pass
+        """Remove the staging directory, then the journal (last: it is the
+        only record of the transaction)."""
+        if self.legacy:
+            try:
+                self.journal_path.unlink()
+            except FileNotFoundError:
+                pass
         for d in (self.dir, self.dir.parent):
             try:
                 d.rmdir()
+            except OSError:
+                pass
+        if not self.legacy:
+            try:
+                self.journal_path.unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                self.journal_path.parent.rmdir()
             except OSError:
                 pass
 
@@ -996,15 +1160,16 @@ class FileTxn:
     def execute(self) -> None:
         """Write the journal, then perform every rename, re-validating each
         source (path and identity) and destination at operation time. Raises
-        on the first failure; the caller reconciles."""
+        on the first failure; the caller reconciles. Refuses while another
+        transaction on this tracker is pending, so a commit marker is never
+        replaced before the transaction it names is settled."""
         if not self.ops:
             return
-        refusal = _txn_base_refusal(self.output_dir)
-        if refusal:
-            raise TrackerError(f"{refusal}; nothing changed")
-        self.dir.mkdir(parents=True, exist_ok=True)
-        fsutil.atomic_write_json(self.dir / JOURNAL_NAME, {
-            "txn": self.id, "tracker": str(self.tracker_path), "ops": self.ops})
+        if any(op["kind"] == "delete" for op in self.ops):
+            refusal = _txn_base_refusal(self.output_dir)
+            if refusal:
+                raise TrackerError(f"{refusal}; nothing changed")
+        self._write_journal()
         for op in self.ops:
             src, dst = Path(op["src"]), Path(op["dst"])
             reason = self._check_end(src, op, staged=False, must_exist=True)
@@ -1018,19 +1183,26 @@ class FileTxn:
             _rename_noclobber(src, dst)
 
     def rollback(self) -> bool:
-        """Put every file back where it was. True if fully restored (the
-        journal is then removed); False leaves the journal for recovery."""
+        """Put every file back where it was. True if every file is accounted
+        for at its original path (the journal is then removed); False leaves
+        the journal for recovery."""
         ok = True
         for op in reversed(self.ops):
             src, dst = Path(op["src"]), Path(op["dst"])
             if not os.path.lexists(dst):
-                continue  # never moved, or already put back
+                if os.path.lexists(src):
+                    continue  # never moved, or already put back
+                ok = False
+                self.why = f"{src} is neither at its original path nor at {dst}"
+                log.error("cannot account for %s: it is neither there nor at %s", src, dst)
+                continue
             reason = (self._check_end(dst, op, staged=op["kind"] == "delete", must_exist=True)
                       or self._check_end(src, op, staged=False, must_exist=False))
             if not reason and os.path.lexists(src):
                 reason = "both it and the original path exist"
             if reason:
                 ok = False
+                self.why = f"{src} could not be restored from {dst}: {reason}"
                 log.error("REFUSED restore of %s from %s: %s", src, dst, reason)
                 continue
             try:
@@ -1038,6 +1210,7 @@ class FileTxn:
                 _rename_noclobber(dst, src)
             except OSError as e:
                 ok = False
+                self.why = f"{src} could not be restored from {dst}: {e}"
                 log.error("could not restore %s from %s: %s", src, dst, e)
         if ok:
             self._cleanup()
@@ -1064,28 +1237,67 @@ class FileTxn:
             except OSError as e:
                 log.error("could not remove staged %s: %s (kept; retried on next write)", staged, e)
                 errors.append(("error", op["src"]))
-        if not errors:
+        if errors:
+            self.why = "staged files could not be removed (see the log)"
+        else:
             self._cleanup()
         return errors
+
+    def _evidence_state(self, lines: list[str]) -> str:
+        """'post' if every row this transaction changed is in its after
+        state, 'pre' if every one is in its before state, else 'ambiguous'."""
+        if not self.evidence:
+            return "ambiguous"
+        rows = scan_lines(lines)[0]
+        states: set[str] = set()
+        for ev in self.evidence:
+            hits = [r for r in rows if r.id == ev["id"]]
+            if len(hits) != 1:
+                return "ambiguous"
+            now = row_evidence(hits[0])
+            if now == ev["post"] and now != ev["pre"]:
+                states.add("post")
+            elif now == ev["pre"] and now != ev["post"]:
+                states.add("pre")
+            else:
+                return "ambiguous"
+        return states.pop() if len(states) == 1 else "ambiguous"
 
     def reconcile(self) -> str:
         """Settle this transaction against the tracker on disk: 'finished'
         (committed, staged deletes removed), 'rolled back' (not committed,
-        files restored) or 'pending' (left for the next run)."""
+        files restored) or 'pending' (left for the next run; `why` says why)."""
         try:
             text = self.tracker_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             text = ""
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            self.why = f"cannot read the tracker: {e}"
             return "pending"
-        if commit_marker(split_lines(text)) == self.id:
+        lines = split_lines(text)
+        if commit_marker(lines) == self.id:
             return "pending" if self.finalize() else "finished"
-        return "rolled back" if self.rollback() else "pending"
+        if self.evidence is None:   # a round-3 journal: the marker alone decides
+            return "rolled back" if self.rollback() else "pending"
+        state = self._evidence_state(lines)
+        if state == "post":
+            log.warning("the tracker's commit marker for transaction %s is missing, but every row "
+                        "it changed shows the change: finishing it", self.id)
+            return "pending" if self.finalize() else "finished"
+        if state == "pre":
+            return "rolled back" if self.rollback() else "pending"
+        self.why = ("the tracker's commit marker for this transaction is missing and its rows "
+                    "match neither the state before nor the state after it (edited by hand?), so "
+                    "it is unknown whether it committed; nothing was guessed. The journal lists "
+                    "every file (src = original path, dst = where it went): put the files where "
+                    "the tracker row says they are, then delete the journal")
+        log.error("transaction %s: %s", self.id, self.why)
+        return "pending"
 
 
 def _clear_unstarted(d: Path) -> bool:
-    """Remove a transaction directory that a crash left before its journal
-    was written (empty, or holding only the journal's temp file)."""
+    """Remove a round-3 transaction directory that a crash left before its
+    journal was written (empty, or holding only the journal's temp file)."""
     try:
         entries = list(d.iterdir())
         if any(not (e.name.startswith(f".{JOURNAL_NAME}.") and e.name.endswith(".tmp")) for e in entries):
@@ -1098,59 +1310,107 @@ def _clear_unstarted(d: Path) -> bool:
         return False
 
 
+def _settle(txn: FileTxn, where: Path, msgs: list[str], left: list[str]) -> None:
+    outcome = txn.reconcile()
+    if outcome == "pending":
+        left.append(f"{where}: could not be finished or rolled back: {txn.why or 'see the log above'}")
+    else:
+        msgs.append(f"{outcome} an interrupted file transaction ({txn.id})")
+
+
 def recover_pending(doc: "TrackerDoc", output_dir: Path) -> list[str]:
     """Settle file transactions an interrupted run left behind, before any
-    writer edits the tracker. Each journal for this tracker is reconciled
-    against the commit marker in the tracker (FileTxn.reconcile).
+    writer edits the tracker.
 
-    Raises TrackerError if anything is left unsettled (an unreadable journal,
-    a path that fails re-validation, a file that cannot be put back): no
-    writer proceeds over an unsettled transaction, so at most one transaction
-    is ever pending and the marker always decides it. Returns log messages.
+    Every journal in the tracker's own `<tracker>.txn/` is reconciled
+    (FileTxn.reconcile), whatever output_dir this run was given; a journal
+    recorded for another output_dir blocks, naming it, rather than being
+    judged with paths contained in a different root. Then
+    `<output_dir>/.tracker-txn/` is checked: a round-3 journal for this
+    tracker is reconciled, and staged files no journal owns block.
+
+    Raises TrackerError if anything is left unsettled: no writer proceeds over
+    an unsettled transaction, so at most one transaction is ever pending.
+    Returns log messages.
     """
-    base = output_dir / TXN_DIRNAME
-    if not os.path.lexists(base):
-        return []
-    refusal = _txn_base_refusal(output_dir)
-    if refusal:
-        raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
+    out = canonical(output_dir)
+    trk = canonical(doc.path)
     msgs: list[str] = []
     left: list[str] = []
-    for d in sorted(base.iterdir()):
-        try:
-            if _is_link_or_reparse(os.lstat(d)):
-                left.append(f"{d}: a symlink or reparse point")
+    owned: set[str] = set()
+
+    reg = journal_dir_for(trk)
+    if os.path.lexists(reg):
+        refusal = _dir_refusal(reg, trk.parent)
+        if refusal:
+            raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
+        for f in sorted(reg.iterdir()):
+            if f.name.startswith(".") and f.name.endswith(".tmp"):
+                try:   # a journal write that never completed: no file was touched yet
+                    f.unlink()
+                except OSError as e:
+                    left.append(f"{f}: {e}")
                 continue
-        except OSError as e:
-            left.append(f"{d}: {e}")
-            continue
-        if not d.is_dir():
-            continue
-        if not (d / JOURNAL_NAME).exists():
-            if not _clear_unstarted(d):
-                left.append(f"{d}: files without a journal")
-            continue
+            if f.suffix != ".json" or not f.is_file():
+                left.append(f"{f}: not a transaction journal")
+                continue
+            try:
+                txn = FileTxn.load(f)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                left.append(f"{f}: unreadable journal ({e})")
+                continue
+            owned.add(txn.id)
+            if path_key(txn.tracker_path) != path_key(trk):
+                left.append(f"{f}: journal names another tracker ({txn.tracker_path})")
+                continue
+            if path_key(txn.output_dir) != path_key(out):
+                left.append(f"{f}: an interrupted transaction in output_dir {txn.output_dir}; rerun "
+                            f"this command with --output-dir {txn.output_dir} to settle it")
+                continue
+            _settle(txn, f, msgs, left)
         try:
-            txn = FileTxn.load(d, output_dir)
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            left.append(f"{d}: unreadable journal ({e})")
-            continue
-        if path_key(txn.tracker_path) != path_key(doc.path):
-            continue
-        outcome = txn.reconcile()
-        if outcome == "pending":
-            left.append(f"{d}: could not be finished or rolled back (see the log above)")
-        else:
-            msgs.append(f"{outcome} an interrupted file transaction ({txn.id})")
-    try:
-        base.rmdir()
-    except OSError:
-        pass
+            reg.rmdir()
+        except OSError:
+            pass
+
+    base = out / TXN_DIRNAME
+    if os.path.lexists(base):
+        refusal = _txn_base_refusal(out)
+        if refusal:
+            raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
+        for d in sorted(base.iterdir()):
+            try:
+                if _is_link_or_reparse(os.lstat(d)):
+                    left.append(f"{d}: a symlink or reparse point")
+                    continue
+            except OSError as e:
+                left.append(f"{d}: {e}")
+                continue
+            if not d.is_dir() or d.name in owned:
+                continue
+            journal = d / JOURNAL_NAME
+            if not journal.exists():
+                if not _clear_unstarted(d):
+                    left.append(f"{d}: staged files that no journal of this tracker accounts for")
+                continue
+            try:
+                txn = FileTxn.load(journal)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                left.append(f"{d}: unreadable journal ({e})")
+                continue
+            if path_key(txn.tracker_path) != path_key(trk):
+                continue   # another tracker's round-3 transaction
+            _settle(txn, d, msgs, left)
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+
     for m in msgs:
         log.warning("%s", m)
     if left:
         raise TrackerError("an earlier tracker command left file changes that could not be settled; "
-                           "nothing changed. Check these by hand, then move the directory aside:\n  "
+                           "nothing changed. Check these by hand, then move them aside:\n  "
                            + "\n  ".join(left))
     return msgs
 
@@ -1457,17 +1717,12 @@ class TrackerDoc:
                 self.lines[r.line_no] = _splice(r.raw, r.header, {}, r.id)
 
     def _section_table(self, section: str) -> tuple[int, list[str]] | None:
-        """(line index right after the section's table separator, header)."""
-        in_section = False
-        for i, line in enumerate(self.lines):
-            m = _SECTION_RE.match(line)
-            if m:
-                in_section = m.group(1).strip() == section
-                continue
-            if in_section and is_separator(line) and i > 0:
-                names = _header_names(split_row(self.lines[i - 1]))
-                if names:
-                    return i + 1, names
+        """(line index right after the section's first tracker table separator,
+        header), from the row scanner, so a table inside a fenced example is
+        never a target."""
+        for t in scan_tables(self.lines):
+            if t.section == section:
+                return t.sep + 1, list(t.names)
         return None
 
     def _section_table_insert_index(self, section: str) -> int | None:
@@ -1704,21 +1959,44 @@ def _prepare_write(doc: TrackerDoc, output_dir: Path, dry_run: bool) -> list[str
     return [] if dry_run else recover_pending(doc, output_dir)
 
 
-def _commit(doc: TrackerDoc, txn: FileTxn, edit) -> list[tuple[str, str]]:
-    """Apply `edit` to the document, run the file ops, and save, as one
-    transaction: the save carries the transaction's commit marker, so any
-    failure is settled by FileTxn.reconcile() against what reached the disk
-    (committed: roll forward; not committed: files and document restored).
-    Returns finalize() outcomes."""
+def _verify_edit(lines: list[str], before: list[TrackerRow], target_id: str, section: str | None,
+                 line: str, added: bool) -> list[TrackerRow]:
+    """Read the edited tracker back before anything is staged: every row the
+    file had is still read (plus the added one), no line became unaccounted,
+    and the target row is read exactly once, in `section`, as `line`.
+    Returns the rows; raises TrackerError (nothing changed) otherwise."""
+    after, problems = scan_lines(lines)
+    want = sorted([r.id for r in before] + ([target_id] if added else []))
+    hits = [r for r in after if r.id == target_id]
+    if problems or sorted(r.id for r in after) != want or len(hits) != 1 \
+            or hits[0].section != section or hits[0].raw != line:
+        raise TrackerError(f"the edited tracker does not read back as intended (row {target_id} "
+                           f"should be in ## {section}); nothing changed. Is a section heading or "
+                           "table inside an unclosed code fence, or duplicated?")
+    return after
+
+
+def _commit(doc: TrackerDoc, txn: FileTxn, edit, *, target_id: str, section: str | None, line: str,
+            added: bool = False) -> list[tuple[str, str]]:
+    """Apply `edit` to the document, read it back (_verify_edit), run the file
+    ops, and save, as one transaction: the journal records the target row's
+    before/after evidence and the save carries the transaction's commit
+    marker, so any failure is settled by FileTxn.reconcile() against what
+    reached the disk (committed: roll forward; not committed: files and
+    document restored). Returns finalize() outcomes."""
     snapshot = list(doc.lines)
+    before = scan_lines(snapshot)[0]
     try:
         edit()
         if txn.ops:
             doc.set_commit_marker(txn.id)
+        after = _verify_edit(doc.lines, before, target_id, section, line, added)
+        if txn.ops:
+            txn.evidence = evidence_for(before, after, [target_id])
         txn.execute()
         doc.save()
     except BaseException as e:
-        outcome = txn.reconcile() if txn.ops else "rolled back"
+        outcome = txn.reconcile() if txn.started else "rolled back"
         if outcome != "finished":
             doc.lines = snapshot
         if isinstance(e, OSError):
@@ -1752,6 +2030,7 @@ def transition(
     them and save with the commit marker (_commit); finalize. `expect_plan`
     binds a confirmation to the exact file ops a dry run showed.
     """
+    output_dir = canonical(output_dir)
     with tracker_lock(doc.path, lock_timeout):
         recovered = _prepare_write(doc, output_dir, dry_run)
         row = doc.get(rid)
@@ -1799,7 +2078,8 @@ def transition(
             doc.stamp_ids()
             doc.replace_row(doc.get(row.id), new_line, new_section)
 
-        result.files += _commit(doc, txn, edit)
+        result.files += _commit(doc, txn, edit, target_id=row.id,
+                                section=new_section if moves_section else row.section, line=new_line)
         return result
 
 
@@ -1850,6 +2130,7 @@ def add_row(
         "Notes": notes,
     }
     section = SECTION_FOR_STATUS[st]
+    output_dir = canonical(output_dir)
     with tracker_lock(doc.path, lock_timeout):
         _prepare_write(doc, output_dir, dry_run)
         rows = doc.rows()
@@ -1870,7 +2151,8 @@ def add_row(
             doc.stamp_ids()
             doc.insert_row(section, line)
 
-        _commit(doc, FileTxn(output_dir, doc.path), edit)
+        _commit(doc, FileTxn(output_dir, doc.path), edit, target_id=rid, section=section, line=line,
+                added=True)
         return next(r for r in doc.rows() if r.id == rid)
 
 
@@ -2073,8 +2355,10 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
     args = build_parser().parse_args(argv)
     paths = resolve_paths(args.config)
-    tracker_path = (args.tracker or paths.applications_file).expanduser()
-    output_dir = (args.output_dir or paths.output_dir).expanduser()
+    # Canonical paths: a journal written now must still name the same files
+    # when the next command runs from another working directory.
+    tracker_path = canonical(args.tracker or paths.applications_file)
+    output_dir = canonical(args.output_dir or paths.output_dir)
 
     try:
         if args.cmd == "find":
