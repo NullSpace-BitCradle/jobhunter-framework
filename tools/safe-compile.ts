@@ -178,7 +178,8 @@ function readableBelowRoot(rel: string, dataTree: boolean): boolean {
   // MiKTeX keeps its log (which names earlier resumes), config and caches here.
   if (/(^|\/)miktex\/(log|config|cache|lock)(\/|$)/.test(rel)) return false;
   const name = rel.slice(rel.lastIndexOf("/") + 1);
-  if (name.endsWith(".fmt") || name === "ls-r" || name.endsWith(".fndb")) return true;
+  // texmf.cnf: TeX Live opens it (kpathsea's own configuration) at the start of every run.
+  if (name.endsWith(".fmt") || name === "ls-r" || name.endsWith(".fndb") || name === "texmf.cnf") return true;
   if (dataTree) return rel.startsWith("fonts/map/");
   return rel.startsWith("tex/") || rel.startsWith("fonts/");
 }
@@ -253,9 +254,11 @@ function isMiktex(): boolean {
  * stops \openin|"cmd". MiKTeX has NO switch for on-the-fly font generation: its source sets
  * the flag true and only the DVI previewer clears it, and the -no-mktex option exists only
  * as an unsupported stub that aborts pdflatex. A missing font therefore still starts
- * miktex-maketfm and Metafont outside the recorder. What stops it here is that tex-guard
- * refuses every way a document names a font, and that the recorder refuses to read any
- * generated font file (only fonts/map may be read from MiKTeX's data tree).
+ * miktex-maketfm and Metafont outside the recorder. Two things limit it: tex-guard refuses
+ * the commands that name or declare a font (\font, \newfont, \DeclareFont*, \usefont;
+ * \fontfamily, \fontsize and font packages are still allowed), and the recorder refuses to
+ * read any generated font file (only fonts/map may be read from MiKTeX's data tree), so a
+ * generated font cannot reach the PDF. The helper may still have run: this is not prevented.
  *
  * TeX Live: the MKTEX* variables below are kpathsea's documented switches for generating
  * tex, tfm, pk and mf files; there is no installer. Not verified on TeX Live.
@@ -347,7 +350,15 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
     }
   }
 
-  const sourceFindings: Finding[] = check ? validate(bytes.toString("utf8"), mcd, { format: "tex", extraSources: extra }).findings : [];
+  let sourceFindings: Finding[] = [];
+  if (check) {
+    try {
+      sourceFindings = validate(bytes.toString("utf8"), mcd, { format: "tex", extraSources: extra }).findings;
+    } catch (err) {
+      // The validator refuses some inputs outright (a job description given for a resume).
+      return fail("validate", `the validator refused this input: ${(err as Error).message}`);
+    }
+  }
   if (sourceFindings.length) return fail("validate", ...describeFindings(name, sourceFindings));
 
   let roots: TexRoots;
@@ -391,7 +402,12 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
       const got = pdfText(pdf, opts.builtinText);
       if (got.error || got.text === undefined) return fail("pdf-text", `cannot read the text of the PDF (${got.via}): ${got.error}`);
       if (!got.text.trim()) return fail("pdf-text", `the PDF shows no text (${got.via})`);
-      const pdfFindings = validate(got.text, mcd, { format: "text", extraSources: extra }).findings;
+      let pdfFindings: Finding[];
+      try {
+        pdfFindings = validate(got.text, mcd, { format: "text", extraSources: extra }).findings;
+      } catch (err) {
+        return fail("pdf-text", `the validator refused the PDF text: ${(err as Error).message}`);
+      }
       if (pdfFindings.length) {
         return fail("pdf-text", `the text the PDF shows (${got.via}) does not match the .tex checks:`, ...describeFindings("the PDF text", pdfFindings));
       }

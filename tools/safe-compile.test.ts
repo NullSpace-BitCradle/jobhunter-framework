@@ -109,6 +109,16 @@ describe("checkFls: read-only parts of the TeX installation", () => {
     )).toEqual([]);
   });
 
+  test("TeX Live's configuration file is readable by name (fixture shaped like a TeX Live .fls; not run on TeX Live)", () => {
+    const live = join(tempRoot, "texlive");
+    for (const d of ["texmf-dist/web2c", "texmf-var/web2c/pdftex", "texmf-var/fonts/map/pdftex/updmap"]) mkdirSync(join(live, d), { recursive: true });
+    expect(checkFls([
+      `PWD ${temp}`, `INPUT ${join(live, "texmf.cnf")}`, `INPUT ${join(live, "texmf-dist", "web2c", "texmf.cnf")}`,
+      `INPUT ${join(live, "texmf-var", "web2c", "pdftex", "pdflatex.fmt")}`,
+      `INPUT ${join(live, "texmf-var", "fonts", "map", "pdftex", "updmap", "pdftex.map")}`, `INPUT ${join(live, "texmf-dist", "tex", "latex", "base", "article.cls")}`,
+    ].join("\n"), temp, { dist: [live, join(live, "texmf-dist")], data: [join(live, "texmf-var")] })).toEqual([]);
+  });
+
   test("a data tree may be read for the font map and a format, nothing else", () => {
     expect(run(
       `INPUT ${join(data, "fonts", "map", "pdftex", "pdftex.map")}`, `INPUT ${join(data, "miktex", "data", "le", "pdftex", "pdflatex.fmt")}`,
@@ -542,13 +552,21 @@ compile("compile in isolation", () => {
       expect(readdirSync(out)).toEqual([`${base}.tex`]); // no PDF left behind
     }, SLOW);
 
-    test("guard off: a page counter set to 120 is caught from the PDF text too", () => {
-      const { out, file, base } = setup(withBody("\\setcounter{page}{120}\\thepage{}"), "pagectr");
-      // The source check sees the literal 120 here; hide it from the source with a macro.
-      writeFileSync(file, withBody("\\setcounter{page}{\\hund}\\thepage{}").replace("\\begin{document}", "\\def\\hund{1\\empty20}\\begin{document}"));
-      const result = safeCompile(file, { ...withMcd(), guard: false });
+    test("guard ON: a number the guard allows (\\today, \\thepage) still reaches only the PDF text, and is caught there", () => {
+      for (const [i, body] of ["\\today{}", "\\thepage{}\\thepage{}\\thepage{}"].entries()) {
+        const { out, file, base } = setup(withBody(body), `today${i}`);
+        const result = safeCompile(file, withMcd());
+        expect([body, result.ok, result.stage]).toEqual([body, false, "pdf-text"]);
+        expect(readdirSync(out)).toEqual([`${base}.tex`]);
+      }
+    }, SLOW);
+
+    test("an input the validator refuses (a job description given for a resume) is a stage failure, not a crash", () => {
+      const { out, file, base } = setup(resume, "jdresume");
+      const result = safeCompile(file, withMcd({ jdPath: exampleMcd }));
       expect(result.ok).toBe(false);
-      expect(["pdf-text", "validate"]).toContain(result.stage!);
+      expect(result.stage).toBe("validate");
+      expect(result.messages.join("\n")).toContain("validator refused");
       expect(readdirSync(out)).toEqual([`${base}.tex`]);
     }, SLOW);
 
@@ -647,6 +665,28 @@ compile("compile in isolation", () => {
         const result = sc(setup(readFileSync(join(repo, path), "utf8")).file);
         expect([path, result.messages, result.ok]).toEqual([path, [], true]);
       }
+    }, SLOW);
+  });
+
+  // pdfTeX 1.40 compresses objects into object streams from PDF 1.5; the scan and the extractor must read them.
+  describe("compressed object streams", () => {
+    const compress = "\\pdfminorversion=5 \\pdfobjcompresslevel=2 ";
+    const resume = example("resume.example.tex");
+    const compressed = (tex: string) => tex.replace("\\begin{document}", `${compress}\\begin{document}`);
+
+    test.each([false, true])("a compressed resume still passes both checks (built-in extractor: %p)", (builtinText) => {
+      const { file } = setup(compressed(resume), `objstm${builtinText}`);
+      const result = safeCompile(file, { mcdPath: exampleMcd, guard: false, builtinText });
+      expect(result.messages).toEqual([]);
+      expect(result.ok).toBe(true);
+      expect(readFileSync(result.pdf!).toString("latin1")).toContain("/ObjStm");
+    }, SLOW);
+
+    test("a payload in a compressed catalog is found", () => {
+      const tex = compressed(doc(String.raw`\pdfcatalog{/OpenAction << /S /JavaScript /JS (app.alert) >>}`));
+      const result = sc(setup(tex, "objstmjs").file, { guard: false });
+      expect(result.stage).toBe("pdf");
+      expect(result.messages.join("\n")).toContain("/JavaScript");
     }, SLOW);
   });
 
