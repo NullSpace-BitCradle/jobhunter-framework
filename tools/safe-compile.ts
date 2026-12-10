@@ -27,10 +27,11 @@ export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_TEX_BYTES = 1_000_000;
 const JOB = "job";
 const OUTPUT_EXTS = new Set(["aux", "log", "out", "toc", "lof", "lot", "pdf", "fls"]);
+// Trees to read from. TEXMF is the union some distributions (Debian's TeX Live)
+// extend with extra trees; TEXMFHOME, the user-writable tree, is subtracted below.
 const ROOT_VARS = [
-  "TEXMFROOT", "TEXMFDIST", "TEXMFMAIN", "TEXMFLOCAL", "TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFVAR", "TEXMFCONFIG",
+  "TEXMFROOT", "TEXMFDIST", "TEXMFMAIN", "TEXMFLOCAL", "TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFVAR", "TEXMFCONFIG", "TEXMF",
 ];
-// TEXMFHOME is deliberately absent: it is the user-writable tree.
 const CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 
 export type Stage = "input" | "guard" | "env" | "compile" | "recorder" | "output";
@@ -118,15 +119,15 @@ export function parseKpseValue(value: string): string[] {
 }
 
 export function texRoots(): string[] {
-  const found = new Set<string>();
-  for (const name of ROOT_VARS) {
+  const query = (name: string): string[] => {
     const r = spawnSync("kpsewhich", [`-var-value=${name}`], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] });
     if (r.error) throw new Error(`cannot run kpsewhich: ${r.error.message}`);
-    for (const dir of parseKpseValue(r.stdout ?? "")) {
-      if (!parse(dir).root || !existsSync(dir) || !statSync(dir).isDirectory()) continue;
-      found.add(canon(dir));
-    }
-  }
+    return parseKpseValue(r.stdout ?? "")
+      .filter((dir) => parse(dir).root && existsSync(dir) && statSync(dir).isDirectory())
+      .map((dir) => canon(dir));
+  };
+  const found = new Set(ROOT_VARS.flatMap(query));
+  for (const dir of query("TEXMFHOME")) found.delete(dir);
   const home = canon(homedir());
   const roots = [...found].filter((r) => {
     // A root that is a filesystem root, the home dir, or above it would allow reading everything.
@@ -193,6 +194,16 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
     return fail("input", `file name must match ${NAME_RE} plus .tex: ${name}`);
   }
   const base = m[1];
+  const outDir = resolve(opts.outDir ?? dirname(source));
+  if (!existsSync(outDir) || !statSync(outDir).isDirectory()) return fail("input", `output dir does not exist: ${outDir}`);
+  const target = join(outDir, `${base}.pdf`);
+  try {
+    // From here on, whatever happens, an older PDF must not outlive this call:
+    // it no longer matches the source.
+    rmSync(target, { force: true });
+  } catch (err) {
+    return fail("output", `cannot remove old ${target}: ${(err as Error).message}`);
+  }
   let st;
   try {
     st = lstatSync(source);
@@ -215,16 +226,6 @@ export function safeCompile(texPath: string, opts: SafeCompileOptions = {}): Saf
     roots = opts.roots ?? texRoots();
   } catch (err) {
     return fail("env", (err as Error).message);
-  }
-
-  const outDir = resolve(opts.outDir ?? dirname(source));
-  if (!existsSync(outDir) || !statSync(outDir).isDirectory()) return fail("input", `output dir does not exist: ${outDir}`);
-  const target = join(outDir, `${base}.pdf`);
-  try {
-    // A failed compile must never leave an older PDF that no longer matches the source.
-    rmSync(target, { force: true });
-  } catch (err) {
-    return fail("output", `cannot remove old ${target}: ${(err as Error).message}`);
   }
 
   const temp = mkdtempSync(join(canon(tmpdir()), "safe-compile-"));

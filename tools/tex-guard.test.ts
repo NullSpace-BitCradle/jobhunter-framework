@@ -17,6 +17,7 @@ test.each([
   [String.raw`\input glyphtounicode`, "\\input"],
   ["^^", "^^"],
   [String.raw`\csname input\endcsname{x}`, "\\csname"],
+  [String.raw`\UseName{input}{x}`, "\\UseName"],
   [String.raw`\InputIfFileExists{x}{}{}`, "\\InputIfFileExists"],
   [String.raw`\makeatletter\@@input x`, "\\makeatletter"],
   [String.raw`\scantokens{x}`, "\\scantokens"],

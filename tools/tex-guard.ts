@@ -11,7 +11,7 @@ import { normalizeEol } from "./latex";
 const blocked = new Set([
   "input", "include", "openin", "read", "readline", "write", "openout", "catcode",
   "filecontents", "verb", "makeatletter", "csname", "scantokens", "pdfobj", "pdffiledump", "pdfmdfivesum",
-  "pdffilesize", "InputIfFileExists", "lstinputlisting", "verbatiminput",
+  "pdffilesize", "InputIfFileExists", "lstinputlisting", "verbatiminput", "UseName",
 ]);
 
 export function findUnsafeTex(tex: string): { token: string; line: number }[] {

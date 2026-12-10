@@ -128,6 +128,56 @@ describe("path and name helpers", () => {
   });
 });
 
+describe("an older PDF never outlives a refused source", () => {
+  test.each([
+    ["the guard", "\\documentclass{article}\\begin{document}\\input{x}\\end{document}\n", "guard"],
+    ["the size limit", "x".repeat(1_000_001), "input"],
+  ])("refused by %s", (_, source, stage) => {
+    const tex = join(tempRoot, `stale-${stage}.tex`);
+    const pdf = join(tempRoot, `stale-${stage}.pdf`);
+    writeFileSync(tex, source);
+    writeFileSync(pdf, "old pdf");
+    expect(safeCompile(tex, { roots: [tempRoot] }).stage).toBe(stage as "guard" | "input");
+    expect(existsSync(pdf)).toBe(false);
+  });
+});
+
+describe("command line (no TeX needed)", () => {
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, [join(repo, "tools", "safe-compile.ts"), ...args], { encoding: "utf8", timeout: 60_000 });
+
+  test("a guard finding exits 1 and names the stage and the token", () => {
+    const tex = join(tempRoot, "cli-guard.tex");
+    writeFileSync(tex, "\\documentclass{article}\\begin{document}\\csname input\\endcsname{x}\\end{document}\n");
+    const r = cli(tex);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("guard failure");
+    expect(r.stderr).toContain("disallowed TeX token \\csname");
+    expect(r.stdout).toBe("");
+  });
+
+  test("a bad file name exits 1 as an input failure", () => {
+    const r = cli(join(tempRoot, "a$(id).tex"));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("input failure");
+  });
+
+  test("no arguments, or --out-dir without a value, exits 2 with usage", () => {
+    for (const args of [[], [join(tempRoot, "x.tex"), "--out-dir"]]) {
+      const r = cli(...args);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("Usage:");
+    }
+  });
+
+  test("the worst exit code wins across several files", () => {
+    const good = join(tempRoot, "cli-guard.tex");
+    const r = cli(good, join(tempRoot, "bad name.tex"));
+    expect(r.status).toBe(1);
+    expect(r.stderr.match(/failure/g)?.length).toBe(2);
+  });
+});
+
 describe("instructions use the isolated compile and the name rule", () => {
   const read = (path: string) => readFileSync(join(repo, path), "utf8");
   const apply = read(".claude/commands/apply.md");
@@ -208,6 +258,7 @@ compile("compile in isolation", () => {
   // Every read technique from the Opus review of the regex guard.
   const reads: [string, string, string][] = [
     ["\\csname input", String.raw`\csname input\endcsname{${P}}`, ""],
+    ["\\UseName{input}", String.raw`\UseName{input}{${P}}`, ""],
     ["\\InputIfFileExists", String.raw`\InputIfFileExists{${P}}{}{}`, ""],
     ["\\@@input", String.raw`\makeatletter\@@input ${P} \makeatother`, ""],
     ["\\@input", String.raw`\makeatletter\@input{${P}}\makeatother`, ""],
@@ -299,19 +350,22 @@ compile("compile in isolation", () => {
 
   describe("filecontents write to another path", () => {
     const victimText = "ORIGINAL VICTIM CONTENT";
-    const targets = (out: string) => [
-      ["a parent directory", "../victim.tex"],
-      ["a subdirectory of the output dir", "applied/victim.tex"],
-      ["an absolute path", fwd(join(out, "applied", "victim.tex"))],
-      ["a top-level name", "victim.tex"],
+    // With the guard off: TeX itself may refuse a write outside the working directory (a compile
+    // failure, or a recorder line when the target already exists); a write inside it is something
+    // only the recorder gate stops.
+    type Stage = "recorder" | "compile";
+    const cases: [string, (out: string) => string, Stage[]][] = [
+      ["parent", () => "../victim.tex", ["compile", "recorder"]],
+      ["absolute", (out) => fwd(join(out, "applied", "victim.tex")), ["compile", "recorder"]],
+      ["sub", () => "applied/victim.tex", ["recorder"]],
+      ["toplevel", () => "victim.tex", ["recorder"]],
     ];
-    test.each(["parent", "sub", "absolute", "toplevel"])("is refused by the guard and by the recorder (%s)", (kind) => {
+    test.each(cases)("is refused by the guard and without it (%s)", (kind, target, stages) => {
       const { out, file } = setup("", `fc-${kind}`);
       mkdirSync(join(out, "applied"), { recursive: true });
       const victim = join(out, "applied", "victim.tex");
       writeFileSync(victim, victimText);
-      const target = targets(out)[["parent", "sub", "absolute", "toplevel"].indexOf(kind)][1];
-      writeFileSync(file, doc(`\\begin{filecontents*}[overwrite]{${target}}\nPWNED\n\\end{filecontents*}`));
+      writeFileSync(file, doc(`\\begin{filecontents*}[overwrite]{${target(out)}}\nPWNED\n\\end{filecontents*}`));
 
       const guarded = safeCompile(file);
       expect(guarded.ok).toBe(false);
@@ -319,7 +373,8 @@ compile("compile in isolation", () => {
 
       const gateOnly = safeCompile(file, { guard: false });
       expect(gateOnly.ok).toBe(false);
-      expect(["recorder", "compile"]).toContain(gateOnly.stage!);
+      expect(stages).toContain(gateOnly.stage!);
+      if (stages.length === 1) expect(gateOnly.messages.some((m) => m.startsWith("OUTPUT not allowed"))).toBe(true);
       expect(readFileSync(victim, "utf8")).toBe(victimText);
       expect(existsSync(join(out, "victim.tex"))).toBe(false);
       expect(existsSync(join(out, "..", "victim.tex"))).toBe(false);
