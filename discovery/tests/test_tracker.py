@@ -276,7 +276,9 @@ class TestCli:
         assert not any((out / f"Resume-A{ext}").exists() for ext in (".pdf", ".tex", ".txt"))
         assert victim.exists(), "a cover link outside output_dir must never be deleted"
         assert jd.exists()
-        assert after.files == f"[jd]({jd})"
+        # The resume link goes with its files; the refused cover keeps its
+        # link, because that file is still on disk.
+        assert after.files == f"[cover]({victim}) / [jd]({jd})"
         assert after.notes.endswith("Declined via /decline: closed.")
 
     def test_files_linked_by_another_row_are_never_touched(self, env, capsys):
