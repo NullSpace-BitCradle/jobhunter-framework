@@ -37,7 +37,7 @@ Deduplicate the URL list (keep first occurrence).
 
 ## Step 3 - Fetch and parse each URL
 
-Run checks 3a, 3b and 3c below on the submitted URL **before** its first WebFetch, and run them again on every redirect target before following it. They are checks you run yourself with Bash or PowerShell; WebFetch does not do them for you.
+Run checks 3a and 3b below on the submitted URL **before** its first WebFetch, and run them again on every redirect target before following it (3c says what to do with the result). They are checks you run yourself with Bash or PowerShell; WebFetch does not do them for you.
 
 **ATS hosts.** Exactly these hostnames, compared as whole strings (so `jobs.lever.co.evil.com` and `evil.com/jobs.lever.co` never match): `boards.greenhouse.io`, `job-boards.greenhouse.io`, `jobs.lever.co`, `jobs.ashbyhq.com`, `jobs.smartrecruiters.com`, `apply.workable.com`.
 
@@ -45,12 +45,12 @@ Run checks 3a, 3b and 3c below on the submitted URL **before** its first WebFetc
 
 **3b. Resolve the host.** The name checks in 3a cannot cover wildcard and loopback DNS names: `lvh.me` and `localtest.me` look like ordinary hosts and resolve to `127.0.0.1`. So before WebFetch, look up the host's A and AAAA records and refuse the URL if there are no answers or if **any** answer is in the 3a ranges. Take the host from the URL (no scheme, port, userinfo or brackets), lowercase it, and write it into the command only if it matches `^[A-Za-z0-9:.-]+$`; otherwise refuse the URL without running anything. Each Bash or PowerShell call is a fresh shell, so paste the function and the call in the same command.
 
-Bash (Git Bash, Linux, macOS). It uses `getent ahosts` where that exists and `nslookup` where it does not (Git Bash, macOS); exit status 0 means every answer is public:
+Bash. It uses `getent ahosts` where that exists (Linux, WSL) and `nslookup` where it does not (Git Bash, macOS); it avoids bash-4-only syntax. Exit status 0 means every answer is public:
 
 ```bash
 # dns_check HOST - exit 0 only if HOST resolves and every A/AAAA answer is public
 dns_check() {
-  local host="$1" addrs ip a b c d
+  local host="$1" addrs ip a b c d o
   [[ "$host" =~ ^[A-Za-z0-9:.-]+$ ]] || { echo "REFUSE: odd characters in host" >&2; return 1; }
   if [[ "$host" == *:* || "$host" =~ ^[0-9.]+$ ]]; then
     addrs="$host"                                   # IP literal: check it directly
@@ -58,16 +58,18 @@ dns_check() {
     addrs=$(getent ahosts "$host" | awk '{print $1}' | sort -u)
   else
     addrs=$( { nslookup -type=A "$host"; nslookup -type=AAAA "$host"; } 2>/dev/null | tr -d '\r' |
-      awk '/^Server:/{f=0} /^Name:/{f=1; next} f && /^Address/{sub(/^[^:]*:[ \t]*/, ""); print} f && /^[ \t]+[0-9a-fA-F]/{print $1}' |
+      awk '/^Server:/{f=0} /^Name:/{f=1; next} /[ \t]has (AAAA )?address /{print $NF} f && /^Address/{sub(/^[^:]*:[ \t]*/, ""); print} f && /^[ \t]+[0-9a-fA-F]/{print $1}' |
       grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*$' | sort -u)
   fi
   [ -n "$addrs" ] || { echo "REFUSE $host: no A/AAAA answers" >&2; return 1; }
   for ip in $addrs; do
-    ip=${ip,,}; ip=${ip%%\%*}
+    ip=$(printf '%s' "${ip%%\%*}" | tr 'A-F' 'a-f')
     case "$ip" in
       ::ffff:*.*) ip=${ip#::ffff:} ;;                                  # mapped v4: check the v4 part
-      ::*|fe[89ab]?:*|f[cd]??:*) echo "REFUSE $host: $ip" >&2; return 1 ;;
-      *:*) continue ;;
+      *:*) if [[ "$ip" =~ ^(0*[0-9a-f]{1,2})?: ]] || [[ "$ip" =~ ^fe[89ab][0-9a-f]: ]] || [[ "$ip" =~ ^f[cd][0-9a-f]{2}: ]]; then
+             echo "REFUSE $host: $ip" >&2; return 1     # ::/8 (any spelling), fe80::/10, fc00::/7
+           fi
+           continue ;;
     esac
     IFS=. read -r a b c d <<< "$ip"
     for o in "$a" "$b" "$c" "$d"; do [[ "$o" =~ ^[0-9]{1,3}$ ]] || { echo "REFUSE $host: bad answer $ip" >&2; return 1; }; done
@@ -112,14 +114,15 @@ function Test-PublicHost {
 }
 ```
 
-Both refuse all of `::/8` (a superset of `::` and `::1` that also covers the IPv4-compatible form), `fe80::/10`, and `fc00::/7`. For an IPv4-mapped answer (`::ffff:a.b.c.d`) they check the IPv4 address inside it instead of refusing the whole `::ffff:0:0/96` block, so a mapped public address passes and a mapped private one is refused. An IP-literal host is checked directly, with no lookup. Treat a refusal like a 3a failure: tell the user which address was refused, drop the URL, and offer the paste route.
+Both refuse all of `::/8` in any spelling (a superset of `::` and `::1` that also covers the IPv4-compatible form and `0:0:0:0:0:0:0:1`), `fe80::/10`, and `fc00::/7`. For an IPv4-mapped answer (`::ffff:a.b.c.d`) they check the IPv4 address inside it instead of refusing the whole `::ffff:0:0/96` block, so a mapped public address passes and a mapped private one is refused. An IP-literal host is checked directly, with no lookup. Treat a refusal like a 3a failure: tell the user which address was refused, drop the URL, and offer the paste route.
 
-Limits, stated plainly: a DNS answer can change between this check and the lookup WebFetch makes for itself (short TTLs, DNS rebinding), and WebFetch may use a different resolver than your shell. This step catches wildcard and loopback names; it does not defend against a host whose DNS answers change between lookups. Treat it as risk reduction, not a guarantee.
+Limits, stated plainly: a DNS answer can change between this check and the lookup WebFetch makes for itself (short TTLs, DNS rebinding), and WebFetch may use a different resolver than your shell. This step catches wildcard and loopback names; it does not defend against a host whose DNS answers change between lookups. On the `getent` path, glibc can leave out AAAA answers when the machine has no usable IPv6, and a resolver that filters AAAA (some ad-blocking resolvers do) hides them from both tools. A private AAAA answer hidden that way is a gap this check cannot see. Treat it as risk reduction, not a guarantee.
 
 **3c. Redirects.** If WebFetch reports a redirect, do not follow it yet. The target is a new URL: run 3a and 3b on it. Then:
 
 - If its host is exactly one of the ATS hosts above and it passes 3a and 3b, follow it automatically.
-- Otherwise (any other host, or a failed check), stop and ask the user before following it, and say which check failed or which host it is. Never follow a redirect that fails 3a or 3b, even if the user asks; offer the paste route instead.
+- If it passes 3a and 3b but the host is not on the ATS list, stop and ask the user before following it, naming the host.
+- If it fails 3a or 3b, do not follow it, even if the user asks: tell them which check failed and offer the paste route instead.
 - Follow at most 5 redirects for one submitted URL, then stop and ask.
 
 **3d. Fetch and extract.** For each URL that passes, use the WebFetch tool to retrieve the page. Extract:
