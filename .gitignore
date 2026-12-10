@@ -25,6 +25,10 @@ Master_Career_Document*.md
 Job_Description-*.md
 applications.md
 applications.md.bak
+applications.md.*.bak
+applications.md.lock
+applications.md.lock.*
+.tracker-txn/
 /output/
 /jobs/
 
