@@ -106,7 +106,10 @@ def _lines(env) -> list[str]:
 
 
 def _leftovers(out: Path) -> list[Path]:
-    return [p for p in out.rglob("*") if ".tracker-txn" in p.parts and p.is_file()]
+    # Staged files under <output_dir>/.tracker-txn, and journals in the
+    # tracker-scoped <tracker>.txn/ (round 4; the tracker sits in out.parent).
+    return ([p for p in out.rglob("*") if ".tracker-txn" in p.parts and p.is_file()]
+            + [p for p in out.parent.glob("*.txn/*") if p.is_file()])
 
 
 def _queued_with_files(env, exts=(".pdf", ".tex", ".txt")) -> tuple[tracker.TrackerRow, list[Path]]:

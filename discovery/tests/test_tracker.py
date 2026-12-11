@@ -468,11 +468,14 @@ class TestMigrate:
         return ["--tracker", str(env["app"]), "--jd-dir", str(env["jobs"]),
                 "--output-dir", str(env["out"]), "--config", str(env["tmp"] / "nope.yaml"), *extra]
 
+    # The legacy Declined delete needs --delete-declined-files since round 4
+    # (a Declined row may have kept its files on purpose); these tests cover
+    # the delete planner, so they pass it.
     @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
     def test_dry_run_changes_nothing(self, env, capsys, flags):
         inside, outside, wrong_ext = self._setup(env)
         before = env["app"].read_text(encoding="utf-8")
-        assert migrate_tracker.main(self._args(env, *flags)) == 0
+        assert migrate_tracker.main(self._args(env, *flags, "--delete-declined-files")) == 0
         assert env["app"].read_text(encoding="utf-8") == before
         assert all(p.exists() for p in inside + [outside, wrong_ext])
         assert not list(env["tmp"].glob("applications.md*.bak"))
@@ -486,7 +489,7 @@ class TestMigrate:
 
     def test_apply_routes_rows_and_contains_deletes(self, env, caplog):
         inside, outside, wrong_ext = self._setup(env)
-        assert migrate_tracker.main(self._args(env, "--apply")) == 0
+        assert migrate_tracker.main(self._args(env, "--apply", "--delete-declined-files")) == 0
         rows = {r.company: r for r in iter_tracker_rows(env["app"])}
         assert rows["Qco"].section == "Queued"
         assert rows["Aco"].section == "In Process"
@@ -507,7 +510,7 @@ class TestMigrate:
             + _row(company="Sco", date="2026-05-01", status="withdrew", files=f"[resume]({f})") + "\n",
             encoding="utf-8")
         before = env["app"].read_text(encoding="utf-8")
-        assert migrate_tracker.main(self._args(env, "--apply")) == 0
+        assert migrate_tracker.main(self._args(env, "--apply", "--delete-declined-files")) == 0
         assert f.exists()
         assert (env["tmp"] / "applications.md.pre-migrate.bak").read_text(encoding="utf-8") == before
 

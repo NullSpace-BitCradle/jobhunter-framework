@@ -7,14 +7,18 @@ Transforms the legacy 2-section layout (## Applications + ## Declined) into the
 1. Routes each row into the correct section based on current Status.
 2. Adds `[jd](<path>)` link to the Files column where the matching JD file
    exists under jobs/.
-3. On a legacy-layout source only: deletes resume + cover letter files for
-   rows that land in ## Declined but still have generated files lying on disk,
-   and drops their links. JD files are never deleted. A source already in the
-   4-section layout has no deletes at all: a Declined row there that still has
-   files kept them on purpose (`transition --keep-files`, or a refused delete).
-   Every delete goes through tracker.py's retention planner and file
+3. Deletes nothing unless `--delete-declined-files` is given. A Declined row
+   that still has generated files may have kept them on purpose
+   (`transition withdrew --keep-files`, or a refused delete), and nothing in
+   a legacy tracker records that decision, so the default run keeps every
+   file and its link and lists what the flag would delete. With the flag, on
+   a legacy-layout source only, the resume + cover letter files of rows that
+   land in ## Declined are deleted and their links dropped (a source already
+   in the 4-section layout has no deletes even then). JD files are never
+   deleted. Every delete goes through tracker.py's retention planner and file
    transaction: contained (the resolved path must be inside output_dir and end
-   in .pdf, .tex or .txt), staged, and committed with the tracker write.
+   in .pdf, .tex or .txt), staged, journaled with each row's before/after
+   state, and committed with the tracker write.
 
 The schema, the row parser and the file transaction come from tracker.py; the
 preamble and section intros come from applications.template.md.
@@ -44,7 +48,9 @@ Safety (it rewrites the whole tracker, so it refuses rather than guesses):
 Usage:
     python3 discovery/migrate_tracker.py             # dry run (default): prints plan
     python3 discovery/migrate_tracker.py --dry-run   # same, explicit
-    python3 discovery/migrate_tracker.py --apply     # write changes to disk
+    python3 discovery/migrate_tracker.py --apply     # write changes to disk (keeps all files)
+    python3 discovery/migrate_tracker.py --apply --delete-declined-files
+                                                     # ...and delete legacy Declined rows' files
 """
 from __future__ import annotations
 
@@ -164,11 +170,15 @@ class Plan:
         self.counts: dict[str, int] = {s: 0 for s in SECTIONS}
         self.outcomes: list[tuple[str, str]] = []
         self.txn: FileTxn | None = None
+        self.kept: list[str] = []      # files --delete-declined-files would delete
 
 
-def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run: bool) -> Plan:
-    """Route, check and render; plan the legacy Declined deletes into a FileTxn."""
+def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run: bool,
+         delete_declined: bool = False) -> Plan:
+    """Route, check and render. With `delete_declined`, plan the legacy
+    Declined deletes into a FileTxn; without it, list them in `kept`."""
     p = Plan()
+    output_dir = tracker.absolute(output_dir)
     lines = split_lines(text)
     p.rows, p.problems = scan_lines(lines)
     print(f"Parsed {len(p.rows)} rows from tracker")
@@ -207,10 +217,19 @@ def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run
         shared = paths_linked_by([r for s, r, _ in routed if s != "Declined"], output_dir)
     header = list(DEFAULT_HEADER)
     by_section: dict[str, list[str]] = {s: [] for s in SECTIONS}
+    changed: list[str] = []
     for section, r, files_col in routed:
-        if legacy and section == "Declined":
-            files_col = tracker._plan_files(files_col, "Declined", r.section, output_dir,
-                                            shared, txn, dry_run, p.outcomes)
+        if legacy and section == "Declined" and delete_declined:
+            planned = tracker._plan_files(files_col, "Declined", r.section, output_dir,
+                                          shared, txn, dry_run, p.outcomes)
+            if planned != files_col:
+                changed.append(r.id)
+            files_col = planned
+        elif legacy and section == "Declined":
+            would: list[tuple[str, str]] = []
+            tracker._plan_files(files_col, "Declined", r.section, output_dir, shared,
+                                FileTxn(output_dir, app_file), True, would)
+            p.kept += [path for outcome, path in would if outcome == "would-delete"]
         updates = {"status": canonical_status(r.status), "files": files_col}
         try:
             by_section[section].append(rewrite_row(r, header, updates, r.id))
@@ -222,6 +241,13 @@ def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run
     # this run has file operations, whose transaction then commits here.
     p.txn = txn
     p.text = render(by_section, txn.id if txn.ops else commit_marker(lines))
+    if txn.ops and not p.problems:
+        # Recovery after a crash reads these to tell which side of the commit
+        # the tracker is on, even if its commit marker is later removed.
+        try:
+            txn.evidence = tracker.evidence_for(p.rows, list(iter_tracker_rows(p.text)), changed)
+        except TrackerError as e:
+            p.problems.append(str(e))
     return p
 
 
@@ -235,21 +261,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jd-dir", type=Path, help="JD directory (default: config.yaml)")
     ap.add_argument("--output-dir", type=Path, help="output_dir (default: config.yaml)")
     ap.add_argument("--config", type=Path, help="framework config.yaml")
+    ap.add_argument("--delete-declined-files", action="store_true",
+                    help="legacy layout only: also delete the resume/cover files of rows landing in "
+                         "## Declined (default: keep them; they may have been kept on purpose)")
     ap.add_argument("--lock-timeout", type=float, default=tracker.LOCK_TIMEOUT_DEFAULT,
                     help="seconds to wait for another tracker writer")
     args = ap.parse_args(argv)
 
     paths = tracker.resolve_paths(args.config)
-    app_file = (args.tracker or paths.applications_file).expanduser()
+    app_file = tracker.canonical(args.tracker or paths.applications_file)
     jobs_dir = (args.jd_dir or paths.jd_dir).expanduser()
-    output_dir = (args.output_dir or paths.output_dir).expanduser()
+    output_dir = tracker.absolute(args.output_dir or paths.output_dir)
+    delete = args.delete_declined_files
 
     if not app_file.exists():
         print(f"Tracker not found at {app_file}", file=sys.stderr)
         return 2
 
     if not args.apply:
-        return _run(app_file, jobs_dir, output_dir, dry_run=True)
+        return _run(app_file, jobs_dir, output_dir, dry_run=True, delete_declined=delete)
     try:
         # Settle, read, check, back up and write under the tracker lock, so no
         # CLI write can land between the read and the rewrite, and no file
@@ -257,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         # tracker this run is about to replace.
         with tracker.tracker_lock(app_file, args.lock_timeout):
             tracker.recover_pending(tracker.TrackerDoc.load(app_file), output_dir)
-            return _run(app_file, jobs_dir, output_dir, dry_run=False)
+            return _run(app_file, jobs_dir, output_dir, dry_run=False, delete_declined=delete)
     except TrackerError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -290,9 +320,10 @@ def write_backup(app_file: Path, text: str) -> Path:
     return backup
 
 
-def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool) -> int:
+def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool,
+         delete_declined: bool = False) -> int:
     text = app_file.read_text(encoding="utf-8")
-    p = plan(app_file, jobs_dir, output_dir, text, dry_run=dry_run)
+    p = plan(app_file, jobs_dir, output_dir, text, dry_run=dry_run, delete_declined=delete_declined)
 
     if p.unknown:
         print(f"\n{len(p.unknown)} row(s) have an unknown status; fix them by hand, then rerun:",
@@ -311,9 +342,15 @@ def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool) -> 
         print("No tracker rows found; nothing to migrate. Nothing was written.")
         return 0
 
-    print(f"{len(p.outcomes)} resume/cover file(s) planned for rows landing in Declined")
-    for outcome, path in p.outcomes:
-        print(f"  {outcome}\t{path}")
+    if delete_declined:
+        print(f"{len(p.outcomes)} resume/cover file(s) planned for rows landing in Declined")
+        for outcome, path in p.outcomes:
+            print(f"  {outcome}\t{path}")
+    elif p.kept:
+        print(f"{len(p.kept)} resume/cover file(s) of rows landing in Declined are kept, with their "
+              "links; rerun with --delete-declined-files to delete them:")
+        for path in p.kept:
+            print(f"  kept\t{path}")
     print()
     print("Section counts after migration:")
     for s in SECTIONS:
@@ -337,7 +374,7 @@ def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool) -> 
             raise TrackerError(f"{app_file} changed on disk during the migration; nothing changed")
         fsutil.atomic_write_text(app_file, p.text)
     except BaseException:
-        outcome = txn.reconcile() if txn.ops else "rolled back"
+        outcome = txn.reconcile() if txn.started else "rolled back"
         if outcome == "pending":
             print("ERROR: some files could not be put back; the next tracker write retries "
                   "(see the log)", file=sys.stderr)

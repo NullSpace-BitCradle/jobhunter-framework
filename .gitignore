@@ -28,6 +28,8 @@ applications.md.bak
 applications.md.*.bak
 applications.md.lock
 applications.md.lock.*
+applications.md.txn/
+*.md.txn/
 .tracker-txn/
 /output/
 /jobs/
