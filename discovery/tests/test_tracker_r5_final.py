@@ -39,7 +39,7 @@ def test_absolute_keeps_dotdot_after_a_symlink(tmp_path):
         pytest.skip("cannot create a directory symlink here")
     given = lexical / "jump" / ".." / "output"
     got = tracker.absolute(given)
-    assert ".." in got.parts, "absolute() collapsed '..' lexically"
+    assert ".." not in got.parts, "absolute() left '..' unresolved"
     # Whatever the OS itself means by the path (POSIX follows `jump` first and
     # lands in physical/; Win32 collapses `..` before following links), the
     # tracker must mean the same file, never the other directory's.
@@ -73,6 +73,19 @@ def test_dead_journal_write_tmp_is_still_cleaned(env):
 
 
 def test_journal_tmp_pattern_matches_fsutil_names():
-    assert tracker._JOURNAL_TMP_RE.match(".1733870000-0a1b2c.json.abc_123.tmp")
-    for name in (".notes.tmp", ".x.json.y.tmp", "1-a.json", ".1-a.json.tmp"):
-        assert not tracker._JOURNAL_TMP_RE.match(name), name
+    assert tracker._JOURNAL_TMP_RE.fullmatch(".1733870000-0a1b2c.json.abc_123.tmp")
+    for name in (".notes.tmp", ".x.json.y.tmp", "1-a.json", ".1-a.json.tmp",
+                 ".123-abcdef.json.k3j_x9q2.tmp\n"):
+        assert not tracker._JOURNAL_TMP_RE.fullmatch(name), repr(name)
+
+
+def test_trailing_dotdot_output_dir_means_the_parent(tmp_path):
+    out = tmp_path / "output"
+    (out / "child").mkdir(parents=True)
+    assert tracker.absolute(out / "child" / "..") == out.resolve()
+
+
+def test_relative_dotdot_resolves_against_cwd(tmp_path, monkeypatch):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "a" / "b")
+    assert tracker.absolute("../out") == (tmp_path / "a" / "out").resolve()

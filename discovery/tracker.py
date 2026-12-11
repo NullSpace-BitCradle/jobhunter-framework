@@ -921,7 +921,7 @@ JOURNAL_VERSION = 2
 _TXN_ID_RE = re.compile(r"^[0-9]+-[0-9a-f]+$")
 # The temp file fsutil.atomic_write_json leaves when a journal write dies
 # (mkstemp: prefix ".<id>.json.", suffix ".tmp"). Only these are ours to remove.
-_JOURNAL_TMP_RE = re.compile(r"^\.[0-9]+-[0-9a-f]+\.json\.[A-Za-z0-9_]+\.tmp$")
+_JOURNAL_TMP_RE = re.compile(r"\.[0-9]+-[0-9a-f]+\.json\.[A-Za-z0-9_]+\.tmp")   # use fullmatch
 
 
 def canonical(p: Path | str) -> Path:
@@ -941,11 +941,15 @@ def absolute(p: Path | str) -> Path:
     user wrote them. Comparison, containment and journaling resolve their own
     paths (path_key, resolve_contained, canonical).
 
-    Deliberately not os.path.abspath: that collapses `a/link/../b` to `a/b`
-    lexically, before the filesystem follows `link`, which names a different
-    directory when `link` is a symlink or junction."""
+    A path containing `..` is resolved instead (canonical): os.path.abspath
+    would collapse `a/link/../b` to `a/b` lexically, before POSIX follows
+    `link`, naming a different directory; and keeping `..` unresolved leaves
+    links that break when a directory along the way goes away. Without `..`,
+    abspath only normalizes `.` and separators, so the given name survives."""
     q = Path(os.path.expanduser(str(p)))
-    return q if q.is_absolute() else Path.cwd() / q
+    if ".." in q.parts or ".." in str(q).replace("\\", "/").split("/"):
+        return canonical(q)
+    return Path(os.path.abspath(q))
 
 
 def journal_dir_for(tracker_path: Path) -> Path:
@@ -1422,7 +1426,7 @@ def recover_pending(doc: "TrackerDoc", output_dir: Path) -> list[str]:
         if refusal:
             raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
         for f in sorted(reg.iterdir()):
-            if _JOURNAL_TMP_RE.match(f.name):
+            if _JOURNAL_TMP_RE.fullmatch(f.name):
                 try:   # a journal write that never completed: no file was touched yet
                     f.unlink()
                 except OSError as e:
