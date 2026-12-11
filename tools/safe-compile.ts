@@ -188,7 +188,8 @@ function readableBelowRoot(rel: string, dataTree: boolean): boolean {
   if (/(^|\/)miktex\/(log|config|cache|lock)(\/|$)/.test(rel)) return false;
   const name = rel.slice(rel.lastIndexOf("/") + 1);
   // texmf.cnf: TeX Live opens it (kpathsea's own configuration) at the start of every run.
-  if (name.endsWith(".fmt") || name === "ls-r" || name.endsWith(".fndb") || name === "texmf.cnf") return true;
+  // ls-R: TeX Live's name is mixed-case, and `rel` keeps case on case-sensitive file systems.
+  if (name.endsWith(".fmt") || name.toLowerCase() === "ls-r" || name.endsWith(".fndb") || name === "texmf.cnf") return true;
   if (dataTree) return rel.startsWith("fonts/map/");
   return rel.startsWith("tex/") || rel.startsWith("fonts/");
 }
