@@ -85,6 +85,20 @@ def test_trailing_dotdot_output_dir_means_the_parent(tmp_path):
     assert tracker.absolute(out / "child" / "..") == out.resolve()
 
 
+def test_dotdot_keeps_a_linked_output_name_after_it(tmp_path, monkeypatch):
+    storage = tmp_path / "storage" / "resumes"
+    storage.mkdir(parents=True)
+    (tmp_path / "work").mkdir()
+    try:
+        os.symlink(storage, tmp_path / "output", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a directory symlink here")
+    monkeypatch.chdir(tmp_path / "work")
+    got = tracker.absolute("../output")
+    assert got.name == "output", "the alias after '..' was resolved away"
+    assert got == tmp_path.resolve() / "output"
+
+
 def test_relative_dotdot_resolves_against_cwd(tmp_path, monkeypatch):
     (tmp_path / "a" / "b").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "a" / "b")

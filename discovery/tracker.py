@@ -945,11 +945,15 @@ def absolute(p: Path | str) -> Path:
     would collapse `a/link/../b` to `a/b` lexically, before POSIX follows
     `link`, naming a different directory; and keeping `..` unresolved leaves
     links that break when a directory along the way goes away. Without `..`,
-    abspath only normalizes `.` and separators, so the given name survives."""
+    abspath only normalizes `.` and separators, so the given name survives.
+    Only the part up to the LAST `..` is resolved; the names after it are kept
+    as given, so `../output` still names an `output` junction or symlink."""
     q = Path(os.path.expanduser(str(p)))
-    if ".." in q.parts or ".." in str(q).replace("\\", "/").split("/"):
-        return canonical(q)
-    return Path(os.path.abspath(q))
+    if ".." not in q.parts:
+        return Path(os.path.abspath(q))
+    last = max(i for i, part in enumerate(q.parts) if part == "..")
+    head = canonical(Path(*q.parts[:last + 1]))
+    return Path(os.path.abspath(head.joinpath(*q.parts[last + 1:])))
 
 
 def journal_dir_for(tracker_path: Path) -> Path:
