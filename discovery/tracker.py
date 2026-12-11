@@ -919,6 +919,9 @@ TXN_DIRNAME = ".tracker-txn"
 JOURNAL_NAME = "journal.json"          # round-3 journals: <output_dir>/.tracker-txn/<txn>/journal.json
 JOURNAL_VERSION = 2
 _TXN_ID_RE = re.compile(r"^[0-9]+-[0-9a-f]+$")
+# The temp file fsutil.atomic_write_json leaves when a journal write dies
+# (mkstemp: prefix ".<id>.json.", suffix ".tmp"). Only these are ours to remove.
+_JOURNAL_TMP_RE = re.compile(r"^\.[0-9]+-[0-9a-f]+\.json\.[A-Za-z0-9_]+\.tmp$")
 
 
 def canonical(p: Path | str) -> Path:
@@ -936,8 +939,13 @@ def absolute(p: Path | str) -> Path:
     is (or sits under) a junction or symlink keeps the name it was given, so
     relative links (`output/Resume.pdf`) are read against that name, as the
     user wrote them. Comparison, containment and journaling resolve their own
-    paths (path_key, resolve_contained, canonical)."""
-    return Path(os.path.abspath(os.path.expanduser(str(p))))
+    paths (path_key, resolve_contained, canonical).
+
+    Deliberately not os.path.abspath: that collapses `a/link/../b` to `a/b`
+    lexically, before the filesystem follows `link`, which names a different
+    directory when `link` is a symlink or junction."""
+    q = Path(os.path.expanduser(str(p)))
+    return q if q.is_absolute() else Path.cwd() / q
 
 
 def journal_dir_for(tracker_path: Path) -> Path:
@@ -1414,7 +1422,7 @@ def recover_pending(doc: "TrackerDoc", output_dir: Path) -> list[str]:
         if refusal:
             raise TrackerError(f"{refusal}; nothing changed. Remove it by hand.")
         for f in sorted(reg.iterdir()):
-            if f.name.startswith(".") and f.name.endswith(".tmp"):
+            if _JOURNAL_TMP_RE.match(f.name):
                 try:   # a journal write that never completed: no file was touched yet
                     f.unlink()
                 except OSError as e:
