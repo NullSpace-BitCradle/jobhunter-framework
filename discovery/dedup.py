@@ -103,9 +103,19 @@ _GEO_SYNONYMS = (
 _GEO_PHRASES = re.compile(
     r"\b(?:north america|south america|central america|latin america|"
     r"north carolina|south carolina|north dakota|south dakota|west virginia|"
-    r"new york|new jersey|new mexico|new hampshire|new zealand|"
-    r"south africa|south korea|north korea)\b"
+    r"new york|new jersey|new mexico|new hampshire|new zealand|new haven|"
+    r"south africa|south korea|north korea|"
+    r"east coast|west coast|bay area|us east(?!\s+coast)|us west(?!\s+coast))\b"
 )
+
+# A compass word is NOT filler: "West Coast" is not "East Coast", "East Bay" is
+# not "Bay Area", "West Haven" is not "New Haven". Applied after the fixed
+# phrases above, it fuses a compass word with the word after it, so the pair
+# stays one distinguishing token ("eastbay", "westhaven"). A compass word with
+# nothing after it ("Remote - Australia East") stays a token of its own, and it
+# does not fuse with another compass word ("North East, England" is not
+# "Northeast") or a stopword ("East Only").
+_GEO_COMPASS = re.compile(r"\b(north|south|east|west)\s+(?!(?:north|south|east|west)\b)([a-z0-9]+)\b")
 
 # Words that carry no geography: work arrangement, filler and qualifiers
 # ("UK only"), and prefixes that many different places share ("San Francisco"
@@ -116,7 +126,7 @@ _GEO_STOPWORDS = frozenset({
     "anywhere", "distributed", "city", "region", "office", "based",
     "only", "flexible", "preferred", "multiple", "locations", "location", "hq",
     "virtual", "telecommute", "full", "time", "various", "eligible", "wfh",
-    "new", "san", "los", "las", "north", "south", "east", "west", "united",
+    "new", "san", "los", "las", "united",
 })
 
 # Tokens that name a country outright (everything else of length 2 is a state
@@ -136,10 +146,28 @@ def _geo_tokens(location: str | None) -> frozenset[str]:
     low = (location or "").lower()
     for pattern, token in _GEO_SYNONYMS:
         low = pattern.sub(token, low)
+    low = _EXTRA_WS.sub(" ", low)
     low = _GEO_PHRASES.sub(lambda m: " " + m.group(0).replace(" ", "") + " ", low)
+    low = _GEO_COMPASS.sub(
+        lambda m: m.group(0) if m.group(2) in _GEO_STOPWORDS else " " + m.group(1) + m.group(2) + " ", low)
     return frozenset(
         w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1
     )
+
+
+# Work-arrangement tags the filters read from the location text: `onsite_required`
+# in filters.example.yaml fires on "on-site" / "onsite" / "in-office", and a
+# hybrid anti-target reads "hybrid". They carry no geography (`_GEO_STOPWORDS`
+# drops them), so dedup compares them separately.
+_ARRANGEMENT_TAGS = (
+    ("hybrid", re.compile(r"\bhybrid\b")),
+    ("onsite", re.compile(r"\bon[\s-]?site\b|\bin[\s-]?office\b")),
+)
+
+
+def _arrangement_tags(job: Job) -> frozenset[str]:
+    low = (job.location or "").lower()
+    return frozenset(tag for tag, pattern in _ARRANGEMENT_TAGS if pattern.search(low))
 
 
 def is_remote_posting(job: Job) -> bool:
@@ -159,6 +187,9 @@ def _board_copy_is_covered(ats: Job, board: Job) -> bool:
     nothing):
 
     * the remote predicate must agree;
+    * the work-arrangement tags ("Hybrid", "On-site", "In-office") must be
+      equal: an ATS copy tagged "(On-site)" must not take a plain board copy
+      with it, because `onsite_required` would then reject the only survivor;
     * the normalized location sets must be EQUAL, or the board's set must be a
       proper subset of the ATS copy's ("Remote - US" board under a
       "Remote - US / UK" ATS copy). A board copy naming ANY place the ATS copy
@@ -169,6 +200,8 @@ def _board_copy_is_covered(ats: Job, board: Job) -> bool:
       is covered only by an equal set.
     """
     if is_remote_posting(ats) != is_remote_posting(board):
+        return False
+    if _arrangement_tags(ats) != _arrangement_tags(board):
         return False
     ga, gb = _geo_tokens(ats.location), _geo_tokens(board.location)
     if ga == gb:

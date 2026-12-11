@@ -733,6 +733,44 @@ UNVERIFIED_FLAG = "description_unverified"
 UNVERIFIED_NOTE = "description unavailable; clearance and certification filters could not be applied"
 
 
+def collapse_matched_variants(results: list) -> list:
+    """Keep one matched row per apply URL, then per (company, title, remote?).
+
+    Cross-source dedup is deliberately conservative (it only drops a board copy
+    that is clearly the same posting), so this is where the remaining
+    board/ATS twins meet. Matched rows with the same non-empty normalized apply
+    URL are one requisition whatever their location text says (an Ashby
+    "(Hybrid)" copy and its JobSpy copy), so they collapse first. The rest
+    collapse per company + normalized title + `is_remote_posting`: a Boston
+    on-site role is not the Remote-US one, so those stay separate.
+    Among copies of one key: a verified copy always beats an UNVERIFIED one (a
+    description-less ATS copy never outranks a board copy whose description was
+    checked), then a direct ATS copy beats a board copy (richer description,
+    direct apply link), then the higher score wins. Unmatched rows pass through.
+    """
+    def rank(tup) -> tuple:
+        score, job, _, _ = tup[:4]
+        return (not (job.raw or {}).get(UNVERIFIED_FLAG), job.source != "board", score)
+
+    def keep_best(rows: list, key_of) -> list:
+        best: dict = {}
+        for tup in rows:
+            key = key_of(tup[1])
+            if key not in best or rank(best[key]) < rank(tup):
+                best[key] = tup
+        return list(best.values())
+
+    collapsed = [tup for tup in results if not tup[2]]
+    matched = [tup for tup in results if tup[2]]
+    with_url = [tup for tup in matched if normalize_url(tup[1].url or "")]
+    no_url = [tup for tup in matched if not normalize_url(tup[1].url or "")]
+    survivors = keep_best(with_url, lambda job: normalize_url(job.url)) + no_url
+    collapsed.extend(keep_best(
+        survivors,
+        lambda job: (normalize_company(job.company or ""), normalize_title(job.title), is_remote_posting(job))))
+    return collapsed
+
+
 def description_missing(job: Job) -> bool:
     """True when the job still has no description although its ATS needs one."""
     return bool(not job.description_text and (job.raw or {}).get("description_pending"))
@@ -1308,20 +1346,27 @@ def parse_digest_matches(path: Path, digest_date: date) -> list[dict]:
     # the first `##` heading; older digests fall back to the heading deny-list.
     explicit = False
     for line in lines:
-        if line.startswith("## "):
+        if re.match(r"^##\s+", line):
             break
         if line.strip() == DIGEST_FORMAT_MARKER:
             explicit = True
             break
     section_name: str | None = None
+    # True only for the line directly after a `## ` heading: the one place the
+    # writer puts MATCH_SECTION_MARKER. A marker anywhere else in a section
+    # (inside a skipped-jobs list, say) does not turn that section into a match
+    # section.
+    just_after_heading = False
 
     def finalize(job: dict | None) -> None:
         if job and job.get("url") and job.get("score") is not None:
             results.append(job)
 
     for line in lines:
+        after_heading, just_after_heading = just_after_heading, False
         h2 = re.match(r"^##\s+(.+?)\s*$", line)
         if h2:
+            just_after_heading = True
             finalize(current_job)
             current_job = None
             section_name = h2.group(1)
@@ -1332,7 +1377,7 @@ def parse_digest_matches(path: Path, digest_date: date) -> list[dict]:
             current_tier = None if explicit else (section_name if is_match_section(section_name) else None)
             continue
 
-        if explicit and line.strip() == MATCH_SECTION_MARKER and section_name:
+        if explicit and after_heading and line.strip() == MATCH_SECTION_MARKER and section_name:
             current_tier = section_name
             continue
 
@@ -1831,24 +1876,7 @@ def main() -> int:
         score = score_job(job, scoring)
         results.append((score, job, True, ""))
 
-    # Collapse variants: for matched rows, keep one per (company, normalized_title).
-    # Cross-source dedup is deliberately conservative (it only drops a board
-    # copy that is clearly the same posting), so this is where the remaining
-    # board/ATS twins meet: a direct ATS copy beats a board copy (richer
-    # description, direct apply link), then the higher score wins.
-    best: dict = {}
-    deduped: list = []
-    for tup in results:
-        _score, _job, _matched, _ = tup
-        if not _matched:
-            deduped.append(tup)
-            continue
-        key = (normalize_company(_job.company or ""), normalize_title(_job.title))
-        rank = (_job.source != "board", _score)
-        if key not in best or (best[key][1].source != "board", best[key][0]) < rank:
-            best[key] = tup
-    deduped.extend(best.values())
-    results = deduped
+    results = collapse_matched_variants(results)
 
     # Candidate company tracking: aggregate board-source matches over time and
     # surface promotion suggestions with auto-detected ATS slugs. Load always so
