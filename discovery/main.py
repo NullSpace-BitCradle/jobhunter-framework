@@ -734,13 +734,16 @@ UNVERIFIED_NOTE = "description unavailable; clearance and certification filters 
 
 
 def collapse_matched_variants(results: list) -> list:
-    """Keep one matched row per (company, normalized title, work mode).
+    """Keep one matched row per apply URL, then per (company, title, remote?).
 
     Cross-source dedup is deliberately conservative (it only drops a board copy
     that is clearly the same posting), so this is where the remaining
-    board/ATS twins meet. Copies with different work modes are different
-    postings (a Boston on-site role is not the Remote-US one) and are all kept.
-    Among copies of one mode: a verified copy always beats an UNVERIFIED one (a
+    board/ATS twins meet. Matched rows with the same non-empty normalized apply
+    URL are one requisition whatever their location text says (an Ashby
+    "(Hybrid)" copy and its JobSpy copy), so they collapse first. The rest
+    collapse per company + normalized title + `is_remote_posting`: a Boston
+    on-site role is not the Remote-US one, so those stay separate.
+    Among copies of one key: a verified copy always beats an UNVERIFIED one (a
     description-less ATS copy never outranks a board copy whose description was
     checked), then a direct ATS copy beats a board copy (richer description,
     direct apply link), then the higher score wins. Unmatched rows pass through.
@@ -749,17 +752,22 @@ def collapse_matched_variants(results: list) -> list:
         score, job, _, _ = tup[:4]
         return (not (job.raw or {}).get(UNVERIFIED_FLAG), job.source != "board", score)
 
-    best: dict = {}
-    collapsed: list = []
-    for tup in results:
-        job, matched = tup[1], tup[2]
-        if not matched:
-            collapsed.append(tup)
-            continue
-        key = (normalize_company(job.company or ""), normalize_title(job.title), classify_work_mode(job))
-        if key not in best or rank(best[key]) < rank(tup):
-            best[key] = tup
-    collapsed.extend(best.values())
+    def keep_best(rows: list, key_of) -> list:
+        best: dict = {}
+        for tup in rows:
+            key = key_of(tup[1])
+            if key not in best or rank(best[key]) < rank(tup):
+                best[key] = tup
+        return list(best.values())
+
+    collapsed = [tup for tup in results if not tup[2]]
+    matched = [tup for tup in results if tup[2]]
+    with_url = [tup for tup in matched if normalize_url(tup[1].url or "")]
+    no_url = [tup for tup in matched if not normalize_url(tup[1].url or "")]
+    survivors = keep_best(with_url, lambda job: normalize_url(job.url)) + no_url
+    collapsed.extend(keep_best(
+        survivors,
+        lambda job: (normalize_company(job.company or ""), normalize_title(job.title), is_remote_posting(job))))
     return collapsed
 
 

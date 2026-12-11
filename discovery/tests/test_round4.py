@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 import main as main_mod
-from dedup import deduplicate_cross_source
+from dedup import _geo_tokens, deduplicate_cross_source
 from main import collapse_matched_variants, is_anti_target, parse_digest_matches
 from scrapers.smartrecruiters import SmartRecruitersScraper
 from tests.test_round3 import CLEARANCE_FILTERS, DetailScraper, _job, _scan_env
@@ -51,12 +51,44 @@ class TestCollapseNeverPrefersUnverifiedOrOtherWorkMode:
         out = collapse_matched_variants([(0, ats, True, ""), (10, board, True, "")])
         assert [t[1].id for t in out] == [ats.id]
 
-    def test_copies_with_different_work_modes_are_all_kept(self):
-        onsite = _job(id="greenhouse:acme:1", location="Boston, MA", remote=False)
-        remote = _job(id="jobspy:linkedin:2", source="board", location="Remote - US", remote=True)
-        hybrid = _job(id="greenhouse:acme:3", location="Boston, MA (Hybrid)", remote=False)
+    def test_remote_and_on_site_copies_are_both_kept_but_hybrid_joins_its_on_site_twin(self):
+        onsite = _job(id="greenhouse:acme:1", location="Boston, MA", remote=False, url="https://ats.example/1")
+        remote = _job(id="jobspy:linkedin:2", source="board", location="Remote - US", remote=True,
+                      url="https://board.example/2")
+        hybrid = _job(id="greenhouse:acme:3", location="Boston, MA (Hybrid)", remote=False,
+                      url="https://ats.example/3")
         out = collapse_matched_variants([(0, onsite, True, ""), (10, remote, True, ""), (5, hybrid, True, "")])
-        assert sorted(t[1].id for t in out) == sorted([onsite.id, remote.id, hybrid.id])
+        assert sorted(t[1].id for t in out) == sorted([remote.id, hybrid.id])
+
+    def test_same_apply_url_collapses_even_when_work_modes_differ(self):
+        ats = _job(id="ashby:acme:1", location="Boston, MA (Hybrid)", remote=False,
+                   url="https://jobs.ashbyhq.com/acme/11111111-2222-3333-4444-555555555555")
+        board = _job(id="jobspy:linkedin:2", source="board", location="Remote - US", remote=True,
+                     url="https://jobs.ashbyhq.com/acme/11111111-2222-3333-4444-555555555555?utm_source=x")
+        out = collapse_matched_variants([(0, ats, True, ""), (10, board, True, "")])
+        assert [t[1].id for t in out] == [ats.id]
+
+    def test_hybrid_ats_copy_and_its_board_copy_collapse_to_one_row(self):
+        ats = _job(id="ashby:acme:1", location="Boston, MA (Hybrid)", remote=False, url="https://ats.example/1")
+        board = _job(id="jobspy:linkedin:2", source="board", location="Boston, MA, USA", remote=False,
+                     url="https://board.example/2")
+        out = collapse_matched_variants([(0, ats, True, ""), (10, board, True, "")])
+        assert [t[1].id for t in out] == [ats.id]
+
+    def test_hybrid_remote_ats_copy_and_its_board_copy_collapse_to_one_row(self):
+        ats = _job(id="greenhouse:acme:1", location="Remote - US (Hybrid)", remote=True, url="https://ats.example/1")
+        board = _job(id="jobspy:linkedin:2", source="board", location="Remote - US", remote=True,
+                     url="https://board.example/2")
+        out = collapse_matched_variants([(0, ats, True, ""), (10, board, True, "")])
+        assert [t[1].id for t in out] == [ats.id]
+
+    def test_e2e_hybrid_ats_and_same_url_board_copy_surface_once(self, tmp_path, monkeypatch):
+        url = "https://jobs.ashbyhq.com/acme/11111111-2222-3333-4444-555555555555"
+        ats = _job(id="ashby:acme:1", location="Boston, MA (Hybrid)", remote=False, url=url)
+        board = _job(id="jobspy:linkedin:2", source="board", location="Boston, MA, USA", remote=False, url=url)
+        run = _scan_env(tmp_path, monkeypatch, "anti_target_patterns: {}\n", [board], "{}")
+        text, _ = run(DetailScraper([ats]))
+        assert text.count(url) == 1
 
     def test_same_work_mode_still_collapses_and_unmatched_rows_pass_through(self):
         a = _job(id="greenhouse:acme:1", location="Remote - UK")
@@ -147,6 +179,37 @@ class TestDedupKeepsDifferingArrangementAndDirection:
         eligible = lambda js: [j for j in js if not is_anti_target(j, filters)[0]]  # noqa: E731
         assert eligible(jobs), "the table must hold an eligible copy"
         assert eligible(survivors)
+
+
+class TestCompassFusion:
+    @pytest.mark.parametrize("ats_loc,board_loc", [
+        ("Remote - North East, England", "Remote - Northeast"),
+        ("Remote - South West, UK", "Remote - Southwest"),
+        ("Remote - North West, UK", "Remote - Northwest"),
+        ("Remote - South East, Australia", "Remote - Southeast"),
+    ])
+    def test_two_word_foreign_region_does_not_swallow_a_one_word_us_region(self, ats_loc, board_loc):
+        jobs = _pair(ats_loc, True, board_loc, True)
+        assert [j.id for j in deduplicate_cross_source(jobs)] == [ATS, BRD]
+
+    def test_us_east_coast_tokenizes_like_east_coast_us(self):
+        assert _geo_tokens("Remote - US East Coast") == _geo_tokens("Remote - East Coast, US") == {"us", "eastcoast"}
+        assert _geo_tokens("Remote - US West Coast") == {"us", "westcoast"}
+        assert _geo_tokens("Remote - US East") == {"useast"}
+
+    @pytest.mark.parametrize("text,expected", [
+        ("Remote - East Only", {"east"}),
+        ("Remote - East Region", {"east"}),
+        ("East or West Coast", {"east", "westcoast"}),
+        ("Remote - North East, England", {"north", "east", "uk"}),
+        ("East Bay, CA", {"eastbay", "ca"}),
+    ])
+    def test_compass_words_do_not_fuse_with_stopwords_or_each_other(self, text, expected):
+        assert _geo_tokens(text) == expected
+
+    def test_same_us_east_coast_copies_still_collapse(self):
+        jobs = _pair("Remote - US East Coast", True, "Remote - East Coast, US", True)
+        assert [j.id for j in deduplicate_cross_source(jobs)] == [ATS]
 
 
 # ---------------------------------------------------------------------------

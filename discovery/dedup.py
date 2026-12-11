@@ -105,15 +105,17 @@ _GEO_PHRASES = re.compile(
     r"north carolina|south carolina|north dakota|south dakota|west virginia|"
     r"new york|new jersey|new mexico|new hampshire|new zealand|new haven|"
     r"south africa|south korea|north korea|"
-    r"east coast|west coast|bay area|us east|us west)\b"
+    r"east coast|west coast|bay area|us east(?!\s+coast)|us west(?!\s+coast))\b"
 )
 
 # A compass word is NOT filler: "West Coast" is not "East Coast", "East Bay" is
 # not "Bay Area", "West Haven" is not "New Haven". Applied after the fixed
 # phrases above, it fuses a compass word with the word after it, so the pair
 # stays one distinguishing token ("eastbay", "westhaven"). A compass word with
-# nothing after it ("Remote - Australia East") stays a token of its own.
-_GEO_COMPASS = re.compile(r"\b(north|south|east|west)\s+([a-z0-9]+)\b")
+# nothing after it ("Remote - Australia East") stays a token of its own, and it
+# does not fuse with another compass word ("North East, England" is not
+# "Northeast") or a stopword ("East Only").
+_GEO_COMPASS = re.compile(r"\b(north|south|east|west)\s+(?!(?:north|south|east|west)\b)([a-z0-9]+)\b")
 
 # Words that carry no geography: work arrangement, filler and qualifiers
 # ("UK only"), and prefixes that many different places share ("San Francisco"
@@ -146,7 +148,8 @@ def _geo_tokens(location: str | None) -> frozenset[str]:
         low = pattern.sub(token, low)
     low = _EXTRA_WS.sub(" ", low)
     low = _GEO_PHRASES.sub(lambda m: " " + m.group(0).replace(" ", "") + " ", low)
-    low = _GEO_COMPASS.sub(lambda m: " " + m.group(1) + m.group(2) + " ", low)
+    low = _GEO_COMPASS.sub(
+        lambda m: m.group(0) if m.group(2) in _GEO_STOPWORDS else " " + m.group(1) + m.group(2) + " ", low)
     return frozenset(
         w for w in _NON_ALNUM.sub(" ", low).split() if w not in _GEO_STOPWORDS and len(w) > 1
     )
