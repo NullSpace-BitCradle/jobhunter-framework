@@ -1,3 +1,6 @@
 # Test / CI dependencies (the runtime dependencies come from requirements.txt).
+# CI installs the pinned set in requirements.lock. Regenerate that file from
+# this one; do not hand-edit the pins.
 -r requirements.txt
 pytest>=9.2.0,<10
+ruff>=0.17.7,<0.18

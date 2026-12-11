@@ -2,260 +2,74 @@
 One-shot migration script for the jobhunter applications tracker.
 
 Transforms the legacy 2-section layout (## Applications + ## Declined) into the
-new 4-section layout (## Queued, ## In Process, ## Rejected, ## Declined) per
-the spec change of 2026-04-22, and:
+4-section layout (## Queued, ## In Process, ## Rejected, ## Declined), and:
 
 1. Routes each row into the correct section based on current Status.
 2. Adds `[jd](<path>)` link to the Files column where the matching JD file
    exists under jobs/.
-3. Deletes resume + cover letter files for rows that land in ## Declined but
-   still have generated PDFs/.tex lying on disk. JD files are never deleted.
+3. Deletes nothing unless `--delete-declined-files` is given. A Declined row
+   that still has generated files may have kept them on purpose
+   (`transition withdrew --keep-files`, or a refused delete), and nothing in
+   a legacy tracker records that decision, so the default run keeps every
+   file and its link and lists what the flag would delete. With the flag, on
+   a legacy-layout source only, the resume + cover letter files of rows that
+   land in ## Declined are deleted and their links dropped (a source already
+   in the 4-section layout has no deletes even then). JD files are never
+   deleted. Every delete goes through tracker.py's retention planner and file
+   transaction: contained (the resolved path must be inside output_dir and end
+   in .pdf, .tex or .txt), staged, journaled with each row's before/after
+   state, and committed with the tracker write.
+
+The schema, the row parser and the file transaction come from tracker.py; the
+preamble and section intros come from applications.template.md.
 
 Designed to be idempotent: re-running on an already-migrated file is a no-op
 (rows already in the correct section stay put; Files column already containing
 a [jd] link is untouched).
 
+Safety (it rewrites the whole tracker, so it refuses rather than guesses):
+  * Every table line in the source must be accounted for (tracker.scan_lines):
+    a row-like line the parser could not place stops the run (exit 2), and so
+    does a value the 4-section layout has no place for (an extra named column,
+    or text under an unlabeled header).
+  * A row whose header already matches the layout is copied byte for byte
+    apart from the cells the migration changes; other rows are rebuilt by
+    column name. The rendered text is parsed back and must hold exactly the
+    source rows (same ids, dates, companies, roles, URLs and notes).
+  * Rows keep the ids they had before the migration (stamped as markers).
+  * `--apply` holds the tracker lock for the whole run and first settles any
+    file transaction an interrupted tracker.py write left (refusing if one
+    cannot be settled), exactly like every other writer. The write is atomic
+    (temp file + os.replace) and carries the commit marker of its own file
+    transaction. The first backup, `<name>.pre-migrate.bak`, is never
+    overwritten; a rerun on changed content writes `<name>.pre-migrate_2.bak`
+    and so on.
+
 Usage:
-    python3 discovery/migrate_tracker.py           # dry run: prints plan
-    python3 discovery/migrate_tracker.py --apply   # write changes to disk
+    python3 discovery/migrate_tracker.py             # dry run (default): prints plan
+    python3 discovery/migrate_tracker.py --dry-run   # same, explicit
+    python3 discovery/migrate_tracker.py --apply     # write changes to disk (keeps all files)
+    python3 discovery/migrate_tracker.py --apply --delete-declined-files
+                                                     # ...and delete legacy Declined rows' files
 """
 from __future__ import annotations
 
 import argparse
+import logging
 import os
-import re
 import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+import fsutil
+import tracker
+from tracker import (
+    DEFAULT_HEADER, SECTIONS, SECTION_FOR_STATUS, FileTxn, TrackerError, TrackerRow,
+    canonical_status, commit_marker, format_link, iter_tracker_rows, parse_links,
+    paths_linked_by, rewrite_row, scan_lines, split_lines, template_sections, to_tilde,
+    with_commit_marker,
+)
 
-
-def _resolve_paths() -> tuple[Path, Path, Path]:
-    """Resolve (applications_file, jd_dir, output_dir) from framework config.
-
-    Order of resolution (same pattern as discovery/main.py):
-      1. $JOBHUNTER_APPLICATIONS_FILE / $JOBHUNTER_JD_DIR / $JOBHUNTER_OUTPUT_DIR
-      2. Keys in <repo>/config.yaml: applications_file, jd_dir, output_dir
-      3. Fallback to <repo>/applications.md, <repo>/jobs, <repo>/output (keeps
-         the script usable standalone before the user has created config.yaml).
-    """
-    cfg: dict = {}
-    config_path = _REPO_ROOT / "config.yaml"
-    if config_path.exists():
-        try:
-            import yaml
-        except ImportError:
-            yaml = None
-        if yaml is not None:
-            try:
-                cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-            except Exception as e:  # pragma: no cover - malformed config
-                print(f"WARN: could not parse {config_path}: {e}", file=sys.stderr)
-
-    def _pick(env_key: str, cfg_key: str, default: Path) -> Path:
-        env = os.environ.get(env_key)
-        if env:
-            return Path(env).expanduser()
-        raw = cfg.get(cfg_key)
-        if raw:
-            return Path(raw).expanduser()
-        return default
-
-    app = _pick("JOBHUNTER_APPLICATIONS_FILE", "applications_file", _REPO_ROOT / "applications.md")
-    jobs = _pick("JOBHUNTER_JD_DIR", "jd_dir", _REPO_ROOT / "jobs")
-    output = _pick("JOBHUNTER_OUTPUT_DIR", "output_dir", _REPO_ROOT / "output")
-    return app, jobs, output
-
-
-APP_FILE, JOBS_DIR, OUTPUT_DIR = _resolve_paths()
-
-# Status -> target section
-SECTION_FOR_STATUS = {
-    "queued": "Queued",
-    "applied": "In Process",
-    "ack": "In Process",
-    "screen": "In Process",
-    "interview": "In Process",
-    "offer": "In Process",
-    "rejected": "Rejected",
-    "withdrew": "Declined",
-    "withdrawn": "Declined",  # tolerate legacy spelling
-    "declined_anti_target": "Declined",
-}
-
-SECTION_ORDER = ["Queued", "In Process", "Rejected", "Declined"]
-
-SECTION_HEADER_TEMPLATE = {
-    "Queued": (
-        "## Queued\n\n"
-        "Generated materials, not yet submitted. `/apply` appends here. "
-        "`/submitted` promotes to `## In Process`. `/decline` removes rows "
-        "and deletes files.\n\n"
-        "| Date Applied | Company | Role | Status | Last Update | Score | Files | URL | Notes |\n"
-        "|---|---|---|---|---|---|---|---|---|\n"
-    ),
-    "In Process": (
-        "## In Process\n\n"
-        "Active applications the user has submitted. Status progresses through "
-        "`applied -> ack -> screen -> interview -> offer`. `/triage` "
-        "fast-forwards status from inbox mail.\n\n"
-        "| Date Applied | Company | Role | Status | Last Update | Score | Files | URL | Notes |\n"
-        "|---|---|---|---|---|---|---|---|---|\n"
-    ),
-    "Rejected": (
-        "## Rejected\n\n"
-        "Applications the company declined, or that went silent for 30+ days. "
-        "Files retained because the user did apply. Serves as a durable skip "
-        "list so discovery does not resurface them.\n\n"
-        "| Date Applied | Company | Role | Status | Last Update | Score | Files | URL | Notes |\n"
-        "|---|---|---|---|---|---|---|---|---|\n"
-    ),
-    "Declined": (
-        "## Declined\n\n"
-        "Roles the user declined to pursue, or that the framework refused to "
-        "tailor due to an anti-target match. Generated resume + cover letter "
-        "files are deleted when a row lands here; JD file under `jobs/` is "
-        "kept. Serves as a durable skip list so discovery does not resurface "
-        "declined roles.\n\n"
-        "| Date Applied | Company | Role | Status | Last Update | Score | Files | URL | Notes |\n"
-        "|---|---|---|---|---|---|---|---|---|\n"
-    ),
-}
-
-PREAMBLE = """# Applications Tracker
-
-Living record of job applications. `/apply` generates resume + cover letter and
-stacks the row under `## Queued`. `/submitted` flips `queued -> applied` and moves
-the row to `## In Process` after the user submits via the company portal.
-`/triage` updates status from inbox mail and moves rows across sections as state
-changes. `/decline` removes a Queued row the user decided not to pursue and
-deletes its generated materials. Hand edits are welcome - the format is plain
-markdown so any editor works.
-
-## Status legend
-
-- `queued` - resume + cover letter generated by `/apply`, not yet submitted via the company portal
-- `applied` - submitted via the company portal (set by `/submitted` or `/triage` on ack)
-- `ack` - automated application acknowledgment received from the ATS
-- `screen` - recruiter screen scheduled or completed
-- `interview` - hiring-manager or technical interview in progress
-- `offer` - offer extended
-- `rejected` - explicit decline from the company, or ghosted for 30+ days
-- `withdrew` - user pulled the application (pre- or post-submit)
-- `declined_anti_target` - framework refused to tailor due to MCD anti-target match
-
-## Section routing
-
-Each row lives in exactly one section, determined by its Status:
-
-| Section | Statuses |
-|---|---|
-| `## Queued` | `queued` |
-| `## In Process` | `applied`, `ack`, `screen`, `interview`, `offer` |
-| `## Rejected` | `rejected` |
-| `## Declined` | `withdrew`, `declined_anti_target` |
-
-When a row's status transitions across a section boundary (e.g. `queued -> applied`, `applied -> rejected`), the row moves to the new section.
-
-## File retention rule
-
-Generated resume + cover letter files (`.tex` + `.pdf`) are retained ONLY for roles the user actually submitted. When a row lands in `## Declined` (user-initiated decline or agent anti-target refusal), the matching resume and cover letter files are deleted. The JD file under `jobs/` is kept regardless - it is the record of what the posting said. Rows in `## Rejected` keep their files since the user did apply.
-
-"""
-
-ROW_START = re.compile(r"^\|\s*(?:\d{4}-\d{2}-\d{2}|unknown)\b")
-
-
-@dataclass
-class Row:
-    """One tracker row, parsed from a single markdown table line."""
-    date: str
-    company: str
-    role: str
-    status: str
-    last_update: str
-    score: str
-    files: str
-    url: str
-    notes: str
-    raw_line: str  # the full original line (for re-emit if we choose)
-
-    def target_section(self) -> str:
-        return SECTION_FOR_STATUS.get(self.status.lower(), "Declined")
-
-    def resume_paths(self) -> list[Path]:
-        """Return absolute paths to resume .tex + .pdf referenced in Files column."""
-        return _extract_label_paths(self.files, label="resume")
-
-    def cover_paths(self) -> list[Path]:
-        return _extract_label_paths(self.files, label="cover")
-
-    def jd_link_present(self) -> bool:
-        return "[jd](" in self.files
-
-    def emit(self, files_override: str | None = None) -> str:
-        files_col = files_override if files_override is not None else self.files
-        return (
-            f"| {self.date} | {self.company} | {self.role} | {self.status} "
-            f"| {self.last_update} | {self.score} | {files_col} | {self.url} | {self.notes} |"
-        )
-
-
-def _extract_label_paths(files_col: str, label: str) -> list[Path]:
-    """Pull `[label](<path>)` links out of the Files column and resolve them to
-    absolute paths. Returns both the .pdf and the matching .tex at the same
-    basename, regardless of which one the link points at.
-    """
-    pattern = re.compile(rf"\[{re.escape(label)}\]\(([^)]+)\)")
-    out: list[Path] = []
-    for match in pattern.finditer(files_col):
-        raw = match.group(1).strip()
-        p = Path(os.path.expanduser(raw))
-        if not p.is_absolute():
-            p = (OUTPUT_DIR / raw).resolve() if not raw.startswith("output/") else (
-                OUTPUT_DIR.parent / raw
-            ).resolve()
-        out.append(p)
-        # Companion .tex / .pdf at same basename
-        if p.suffix == ".pdf":
-            out.append(p.with_suffix(".tex"))
-        elif p.suffix == ".tex":
-            out.append(p.with_suffix(".pdf"))
-    return out
-
-
-def parse_rows(lines: list[str]) -> list[Row]:
-    rows: list[Row] = []
-    for line in lines:
-        if not ROW_START.match(line):
-            continue
-        # Split on | and trim each cell; leading/trailing emptiness from the |...|
-        # wrapper is expected. Need at least 9 data cells.
-        cells = [c.strip() for c in line.rstrip("\n").split("|")]
-        # Trim leading and trailing empty cells from outer pipes
-        # Format: ['', date, company, role, status, last_update, score, files, url, notes, '']
-        if cells and cells[0] == "":
-            cells = cells[1:]
-        if cells and cells[-1] == "":
-            cells = cells[:-1]
-        if len(cells) < 9:
-            print(f"WARN: short row, skipping: {line[:120]!r}", file=sys.stderr)
-            continue
-        row = Row(
-            date=cells[0],
-            company=cells[1],
-            role=cells[2],
-            status=cells[3],
-            last_update=cells[4],
-            score=cells[5],
-            files=cells[6],
-            url=cells[7],
-            notes=" | ".join(cells[8:]),  # notes may contain | chars
-            raw_line=line,
-        )
-        rows.append(row)
-    return rows
+log = logging.getLogger("migrate_tracker")
 
 
 def sanitize(name: str) -> str:
@@ -266,7 +80,7 @@ def sanitize(name: str) -> str:
     return out
 
 
-def find_jd_path(row: Row, jd_index: dict[str, Path]) -> Path | None:
+def find_jd_path(row: TrackerRow, jd_index: dict[str, Path]) -> Path | None:
     """Best-effort match of a tracker row to a JD file on disk.
 
     Strategy:
@@ -281,155 +95,295 @@ def find_jd_path(row: Row, jd_index: dict[str, Path]) -> Path | None:
     if direct in jd_index:
         return jd_index[direct]
 
-    # Fuzzy: filename starts with Job_Description-<sanitized-company>-
     co = sanitize(row.company)
-    candidates = [
-        p for fn, p in jd_index.items()
-        if fn.startswith(f"Job_Description-{co}-")
-    ]
+    candidates = [p for fn, p in jd_index.items() if fn.startswith(f"Job_Description-{co}-")]
     if len(candidates) == 1:
         return candidates[0]
 
-    # Multi-word role: try prefix matching on first 2-3 role tokens
     role_tokens = sanitize(row.role).split("_")
     if role_tokens and candidates:
         for n in (4, 3, 2):
             prefix = "_".join(role_tokens[:n])
-            matches = [
-                p for fn, p in jd_index.items()
-                if fn.startswith(f"Job_Description-{co}-{prefix}")
-            ]
+            matches = [p for fn, p in jd_index.items()
+                       if fn.startswith(f"Job_Description-{co}-{prefix}")]
             if len(matches) == 1:
                 return matches[0]
-
     return None
 
 
-def build_files_column(row: Row, jd_path: Path | None) -> str:
-    """Reassemble the Files cell, preserving existing resume + cover links and
-    appending a [jd](path) link if one is not already present.
-    """
+def build_files_column(row: TrackerRow, jd_path: Path | None) -> str:
+    """Reassemble the Files cell, preserving existing links and appending a
+    [jd](path) link if one is not already present."""
     base = row.files.strip()
-    if jd_path is None:
+    if jd_path is None or any(lk.label == "jd" for lk in parse_links(base)):
         return base
-    if row.jd_link_present():
-        return base
-    jd_link = f"[jd]({_to_tilde(jd_path)})"
-    if not base:
-        return jd_link
-    return f"{base} / {jd_link}"
+    jd_link = format_link("jd", to_tilde(jd_path))
+    return f"{base} / {jd_link}" if base else jd_link
 
 
-def _to_tilde(p: Path) -> str:
-    """Render a path with ~ for the user's home dir so tracker entries stay
-    portable across machines."""
-    home = Path.home()
-    try:
-        rel = p.resolve().relative_to(home)
-        return f"~/{rel}"
-    except ValueError:
-        return str(p)
+def render(by_section: dict[str, list[str]], marker: str | None,
+           template_text: str | None = None) -> str:
+    """Build the migrated tracker text from the template and the routed row
+    lines, ending with the commit marker when there is one."""
+    preamble, blocks = template_sections(template_text)
+    out = [preamble.rstrip("\n") + "\n\n"]
+    for section in SECTIONS:
+        out.append(blocks[section].rstrip("\n") + "\n")
+        for line in by_section[section]:
+            out.append(line + "\n")
+        out.append("\n")
+    text = "".join(out).rstrip("\n") + "\n"
+    if marker:
+        text = "\n".join(with_commit_marker(split_lines(text), marker)) + "\n"
+    return text
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true", help="write changes to disk")
-    args = ap.parse_args()
+def _fingerprint(r: TrackerRow) -> tuple:
+    return (r.id, r.date, r.company, r.role, r.url, r.notes, r.get("Score"), r.get("Last Update"))
 
-    if not APP_FILE.exists():
-        print(f"Tracker not found at {APP_FILE}", file=sys.stderr)
-        return 2
 
-    text = APP_FILE.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    rows = parse_rows(lines)
-    print(f"Parsed {len(rows)} rows from tracker")
+def verify_render(source_rows: list[TrackerRow], new_text: str) -> list[str]:
+    """The rendered text must parse back to exactly the source rows."""
+    after = list(iter_tracker_rows(new_text))
+    want = sorted(_fingerprint(r) for r in source_rows)
+    got = sorted(_fingerprint(r) for r in after)
+    if want == got:
+        return []
+    missing = [f for f in want if f not in got]
+    extra = [f for f in got if f not in want]
+    return [f"rendered tracker does not match the source: {len(source_rows)} row(s) in, "
+            f"{len(after)} out; missing {missing[:3]}, unexpected {extra[:3]}"]
 
-    # Build JD index
+
+def is_legacy_layout(lines: list[str]) -> bool:
+    """True unless the source already has all four section headings."""
+    headings = {m.group(1).strip() for ln in lines if (m := tracker._SECTION_RE.match(ln))}
+    return not set(SECTIONS) <= headings
+
+
+class Plan:
+    def __init__(self) -> None:
+        self.text = ""
+        self.problems: list[str] = []
+        self.unknown: list[TrackerRow] = []
+        self.rows: list[TrackerRow] = []
+        self.counts: dict[str, int] = {s: 0 for s in SECTIONS}
+        self.outcomes: list[tuple[str, str]] = []
+        self.txn: FileTxn | None = None
+        self.kept: list[str] = []      # files --delete-declined-files would delete
+
+
+def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run: bool,
+         delete_declined: bool = False) -> Plan:
+    """Route, check and render. With `delete_declined`, plan the legacy
+    Declined deletes into a FileTxn; without it, list them in `kept`."""
+    p = Plan()
+    output_dir = tracker.absolute(output_dir)
+    lines = split_lines(text)
+    p.rows, p.problems = scan_lines(lines)
+    print(f"Parsed {len(p.rows)} rows from tracker")
+
     jd_index: dict[str, Path] = {}
-    if JOBS_DIR.is_dir():
-        for f in JOBS_DIR.iterdir():
+    if jobs_dir.is_dir():
+        for f in jobs_dir.iterdir():
             if f.is_file() and f.suffix == ".md":
                 jd_index[f.name] = f
-    print(f"Found {len(jd_index)} JD files under {JOBS_DIR}")
+    print(f"Found {len(jd_index)} JD files under {jobs_dir}")
 
-    # Bucket rows by target section
-    by_section: dict[str, list[Row]] = {s: [] for s in SECTION_ORDER}
-    jd_added_count = 0
-    jd_missing: list[str] = []
-    for r in rows:
-        target = r.target_section()
-        jd = find_jd_path(r, jd_index)
-        if jd is not None and not r.jd_link_present():
-            jd_added_count += 1
-        elif jd is None and not r.jd_link_present():
-            jd_missing.append(f"{r.company} / {r.role}")
-        r._resolved_jd = jd  # type: ignore[attr-defined]
-        by_section[target].append(r)
-
-    print(f"Adding [jd] link to {jd_added_count} row(s)")
-    if jd_missing:
-        print(f"  ({len(jd_missing)} row(s) have no matching JD file; leaving Files unchanged)")
-
-    # Files to delete (rows going to ## Declined that still have resume/cover files)
-    to_delete: list[Path] = []
-    for r in by_section["Declined"]:
-        for p in r.resume_paths():
-            if p.exists():
-                to_delete.append(p)
-        for p in r.cover_paths():
-            if p.exists():
-                to_delete.append(p)
-    # Dedupe
-    to_delete_unique: list[Path] = []
-    seen_set: set[Path] = set()
-    for p in to_delete:
-        if p in seen_set:
+    routed: list[tuple[str, TrackerRow, str]] = []
+    jd_added = jd_missing = 0
+    for r in p.rows:
+        target = SECTION_FOR_STATUS.get(canonical_status(r.status))
+        if target is None:
+            p.unknown.append(r)
             continue
-        seen_set.add(p)
-        to_delete_unique.append(p)
-    print(f"Will delete {len(to_delete_unique)} resume/cover file(s) from Declined rows")
-    for p in to_delete_unique:
-        print(f"  rm  {p}")
+        jd = find_jd_path(r, jd_index)
+        if not any(lk.label == "jd" for lk in parse_links(r.files)):
+            if jd is not None:
+                jd_added += 1
+            else:
+                jd_missing += 1
+        routed.append((target, r, build_files_column(r, jd)))
+    print(f"Adding [jd] link to {jd_added} row(s)")
+    if jd_missing:
+        print(f"  ({jd_missing} row(s) have no matching JD file; leaving Files unchanged)")
 
-    # Build new tracker content
-    out: list[str] = [PREAMBLE.rstrip("\n") + "\n"]
-    for section in SECTION_ORDER:
-        out.append(SECTION_HEADER_TEMPLATE[section])
-        for r in by_section[section]:
-            jd = getattr(r, "_resolved_jd", None)
-            files_col = build_files_column(r, jd)
-            out.append(r.emit(files_override=files_col) + "\n")
-        out.append("\n")
-    new_text = "".join(out).rstrip("\n") + "\n"
+    txn = FileTxn(output_dir, app_file)
+    legacy = is_legacy_layout(lines)
+    shared: set[str] = set()
+    if legacy:
+        # Files a non-Declined row still links (same file names reused by a
+        # re-application) are kept.
+        shared = paths_linked_by([r for s, r, _ in routed if s != "Declined"], output_dir)
+    header = list(DEFAULT_HEADER)
+    by_section: dict[str, list[str]] = {s: [] for s in SECTIONS}
+    changed: list[str] = []
+    for section, r, files_col in routed:
+        if legacy and section == "Declined" and delete_declined:
+            planned = tracker._plan_files(files_col, "Declined", r.section, output_dir,
+                                          shared, txn, dry_run, p.outcomes)
+            if planned != files_col:
+                changed.append(r.id)
+            files_col = planned
+        elif legacy and section == "Declined":
+            would: list[tuple[str, str]] = []
+            tracker._plan_files(files_col, "Declined", r.section, output_dir, shared,
+                                FileTxn(output_dir, app_file), True, would)
+            p.kept += [path for outcome, path in would if outcome == "would-delete"]
+        updates = {"status": canonical_status(r.status), "files": files_col}
+        try:
+            by_section[section].append(rewrite_row(r, header, updates, r.id))
+        except TrackerError as e:
+            p.problems.append(f"line {r.line_no + 1}: {r.company} - {r.role}: {e}")
+        p.counts[section] += 1
 
-    print()
-    print("Section counts after migration:")
-    for s in SECTION_ORDER:
-        print(f"  {s}: {len(by_section[s])} row(s)")
+    # The source's own commit marker is kept (so a rerun stays a no-op) unless
+    # this run has file operations, whose transaction then commits here.
+    p.txn = txn
+    p.text = render(by_section, txn.id if txn.ops else commit_marker(lines))
+    if txn.ops and not p.problems:
+        # Recovery after a crash reads these to tell which side of the commit
+        # the tracker is on, even if its commit marker is later removed.
+        try:
+            txn.evidence = tracker.evidence_for(p.rows, list(iter_tracker_rows(p.text)), changed)
+        except TrackerError as e:
+            p.problems.append(str(e))
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="write changes to disk")
+    mode.add_argument("--dry-run", action="store_true", help="print the plan only (the default)")
+    ap.add_argument("--tracker", type=Path, help="applications file (default: config.yaml)")
+    ap.add_argument("--jd-dir", type=Path, help="JD directory (default: config.yaml)")
+    ap.add_argument("--output-dir", type=Path, help="output_dir (default: config.yaml)")
+    ap.add_argument("--config", type=Path, help="framework config.yaml")
+    ap.add_argument("--delete-declined-files", action="store_true",
+                    help="legacy layout only: also delete the resume/cover files of rows landing in "
+                         "## Declined (default: keep them; they may have been kept on purpose)")
+    ap.add_argument("--lock-timeout", type=float, default=tracker.LOCK_TIMEOUT_DEFAULT,
+                    help="seconds to wait for another tracker writer")
+    args = ap.parse_args(argv)
+
+    paths = tracker.resolve_paths(args.config)
+    app_file = tracker.canonical(args.tracker or paths.applications_file)
+    jobs_dir = (args.jd_dir or paths.jd_dir).expanduser()
+    output_dir = tracker.absolute(args.output_dir or paths.output_dir)
+    delete = args.delete_declined_files
+
+    if not app_file.exists():
+        print(f"Tracker not found at {app_file}", file=sys.stderr)
+        return 2
 
     if not args.apply:
+        return _run(app_file, jobs_dir, output_dir, dry_run=True, delete_declined=delete)
+    try:
+        # Settle, read, check, back up and write under the tracker lock, so no
+        # CLI write can land between the read and the rewrite, and no file
+        # transaction an interrupted write left is ever judged against a
+        # tracker this run is about to replace.
+        with tracker.tracker_lock(app_file, args.lock_timeout):
+            tracker.recover_pending(tracker.TrackerDoc.load(app_file), output_dir)
+            return _run(app_file, jobs_dir, output_dir, dry_run=False, delete_declined=delete)
+    except TrackerError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"ERROR: could not write the migrated tracker ({e}); {app_file} was not changed",
+              file=sys.stderr)
+        return 2
+
+
+def write_backup(app_file: Path, text: str) -> Path:
+    """Save `text` as the pre-migration backup and return its path.
+
+    The first backup, `<name>.pre-migrate.bak`, is created exclusively and is
+    never overwritten. If it exists with other content, the next free
+    `<name>.pre-migrate_N.bak` is used. The copy is read back before returning.
+    """
+    first = app_file.with_name(app_file.name + ".pre-migrate.bak")
+    try:
+        with open(first, "x", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        backup = first
+    except FileExistsError:
+        if first.read_text(encoding="utf-8") == text:
+            return first
+        backup = fsutil.write_new_text(app_file.parent, app_file.name + ".pre-migrate", text, suffix=".bak")
+    if backup.read_text(encoding="utf-8") != text:
+        raise OSError(f"backup {backup} does not match the tracker")
+    return backup
+
+
+def _run(app_file: Path, jobs_dir: Path, output_dir: Path, *, dry_run: bool,
+         delete_declined: bool = False) -> int:
+    text = app_file.read_text(encoding="utf-8")
+    p = plan(app_file, jobs_dir, output_dir, text, dry_run=dry_run, delete_declined=delete_declined)
+
+    if p.unknown:
+        print(f"\n{len(p.unknown)} row(s) have an unknown status; fix them by hand, then rerun:",
+              file=sys.stderr)
+        for r in p.unknown:
+            print(f"  line {r.line_no + 1}: {r.company} - {r.role}: status {r.status!r}", file=sys.stderr)
+        return 2
+
+    problems = p.problems or verify_render(p.rows, p.text)
+    if problems:
+        print(f"\nRefusing to migrate: {len(problems)} problem(s). Nothing was written.", file=sys.stderr)
+        for line in problems:
+            print(f"  {line}", file=sys.stderr)
+        return 2
+    if not p.rows:
+        print("No tracker rows found; nothing to migrate. Nothing was written.")
+        return 0
+
+    if delete_declined:
+        print(f"{len(p.outcomes)} resume/cover file(s) planned for rows landing in Declined")
+        for outcome, path in p.outcomes:
+            print(f"  {outcome}\t{path}")
+    elif p.kept:
+        print(f"{len(p.kept)} resume/cover file(s) of rows landing in Declined are kept, with their "
+              "links; rerun with --delete-declined-files to delete them:")
+        for path in p.kept:
+            print(f"  kept\t{path}")
+    print()
+    print("Section counts after migration:")
+    for s in SECTIONS:
+        print(f"  {s}: {p.counts[s]} row(s)")
+
+    if dry_run:
         print()
         print("DRY RUN - no changes written. Re-run with --apply to commit.")
         return 0
 
-    # Write new tracker
-    backup = APP_FILE.with_suffix(".md.bak")
-    backup.write_text(text, encoding="utf-8")
-    APP_FILE.write_text(new_text, encoding="utf-8")
-    print(f"Wrote {APP_FILE} (backup at {backup})")
-
-    # Delete files
-    deleted = 0
-    for p in to_delete_unique:
-        try:
-            p.unlink()
-            deleted += 1
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            print(f"  WARN: could not delete {p}: {e}", file=sys.stderr)
-    print(f"Deleted {deleted} file(s)")
+    if p.text == text:
+        print(f"{app_file} is already migrated; tracker not rewritten")
+        return 0
+    # Distinct from the `<name>.bak` that every tracker.py write refreshes,
+    # so the first CLI write after a migration doesn't overwrite this copy.
+    backup = write_backup(app_file, text)
+    txn = p.txn
+    try:
+        txn.execute()
+        if app_file.read_text(encoding="utf-8") != text:
+            raise TrackerError(f"{app_file} changed on disk during the migration; nothing changed")
+        fsutil.atomic_write_text(app_file, p.text)
+    except BaseException:
+        outcome = txn.reconcile() if txn.started else "rolled back"
+        if outcome == "pending":
+            print("ERROR: some files could not be put back; the next tracker write retries "
+                  "(see the log)", file=sys.stderr)
+        raise
+    print(f"Wrote {app_file} (backup at {backup})")
+    errors = txn.finalize()
+    deleted = sum(1 for o, _ in p.outcomes if o == "deleted") - len(errors)
+    left = sum(1 for o, _ in p.outcomes if o in ("refused", "shared", "error")) + len(errors)
+    print(f"Deleted {deleted} file(s)" + (f"; left {left} in place (see above and the log)" if left else ""))
     return 0
 
 

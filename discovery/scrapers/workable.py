@@ -12,7 +12,8 @@ from typing import Optional
 
 import requests
 
-from .base import Scraper, Job, strip_html, parse_iso
+from .base import Scraper, Job, id_field, strip_html, parse_iso, parse_records, text_field
+from url_utils import is_safe_ats_id
 
 logger = logging.getLogger(__name__)
 
@@ -43,30 +44,28 @@ class WorkableScraper(Scraper):
             logger.warning("%s: Workable returned non-JSON", company_name)
             return []
 
+        if not isinstance(data, dict):
+            logger.warning("%s: unexpected Workable response shape", company_name)
+            return []
+
         jobs_raw = data.get("jobs") or []
         if not jobs_raw:
             logger.warning("%s: Workable returned 0 jobs - verify slug '%s'", company_name, company_slug)
             return []
 
-        jobs: list[Job] = []
-        for j in jobs_raw:
-            job_id = j.get("id") or j.get("shortcode", "")
+        def parse(j: dict) -> Optional[Job]:
+            job_id = id_field(j.get("id")) or id_field(j.get("shortcode"))
             if not job_id:
-                continue
-            title = (j.get("title") or "").strip()
+                return None
+            title = text_field(j.get("title"))
 
-            location_parts = []
-            if j.get("city"):
-                location_parts.append(j["city"])
-            if j.get("region"):
-                location_parts.append(j["region"])
-            if j.get("country"):
-                location_parts.append(j["country"])
-            location = ", ".join(location_parts)
+            location_parts = [text_field(j.get(k)) for k in ("city", "region", "country")]
+            location = ", ".join(p for p in location_parts if p)
 
-            apply_url = j.get("url") or j.get("application_url") or ""
-            if not apply_url and j.get("shortcode"):
-                apply_url = f"https://apply.workable.com/{company_slug}/j/{j['shortcode']}/"
+            apply_url = text_field(j.get("url")) or text_field(j.get("application_url"))
+            shortcode = j.get("shortcode")
+            if not apply_url and isinstance(shortcode, str) and is_safe_ats_id(shortcode):
+                apply_url = f"https://apply.workable.com/{company_slug}/j/{shortcode}/"
 
             posted_at = parse_iso(j.get("created_at") or j.get("published_on"))
             description = strip_html(j.get("description") or "")
@@ -79,7 +78,7 @@ class WorkableScraper(Scraper):
             elif "remote" in location.lower():
                 remote = True
 
-            jobs.append(Job(
+            return Job(
                 id=f"workable:{company_slug}:{job_id}",
                 company=company_name,
                 company_slug=company_slug,
@@ -91,5 +90,6 @@ class WorkableScraper(Scraper):
                 posted_at=posted_at,
                 description_text=description,
                 raw=j,
-            ))
-        return jobs
+            )
+
+        return parse_records(jobs_raw, parse, company_name, "Workable")

@@ -275,3 +275,24 @@ class TestRealJobspyRowShape:
             "date_posted": pd.Timestamp("2026-04-10"),
         }])
         assert jobs[0].posted_at == datetime(2026, 4, 10, tzinfo=timezone.utc)
+
+
+class TestMalformedRows:
+    @patch("jobspy.scrape_jobs")
+    def test_a_row_that_fails_to_parse_is_skipped_and_reported_once(self, mock_scrape, caplog):
+        scraper = JobspyScraper()
+        mock_scrape.return_value = _make_df([SAMPLE_ROWS[0], SAMPLE_ROWS[1]])
+        real = scraper._row_to_job
+
+        def flaky(row, pd_mod):
+            if row.get("site") == "indeed":
+                raise TypeError("boom")
+            return real(row, pd_mod)
+
+        config = {"enabled": True, "sites": ["linkedin"], "location": "USA",
+                  "results_wanted": 20, "hours_old": 72}
+        with patch.object(scraper, "_row_to_job", side_effect=flaky), caplog.at_level("WARNING"):
+            jobs = scraper.fetch_jobs_by_search(config, {"domain_keywords_in_title": ["security"]})
+        assert [j.company for j in jobs] == ["Datadog"]
+        assert [r.getMessage() for r in caplog.records if "malformed" in r.getMessage()] == [
+            "JobSpy: skipped 1 malformed row(s)"]

@@ -90,8 +90,14 @@ class JobspyScraper(Scraper):
         import pandas as pd
 
         jobs = []
+        malformed = 0
         for row in df.to_dict("records"):
-            job = self._row_to_job(row, pd)
+            try:
+                job = self._row_to_job(row, pd)
+            except (AttributeError, TypeError, ValueError, KeyError, OverflowError) as e:
+                malformed += 1
+                logger.debug("JobSpy: row failed to parse: %r", e)
+                continue
             if job:
                 if is_remote and not job.location:
                     job.location = f"Remote, {location}"
@@ -99,6 +105,8 @@ class JobspyScraper(Scraper):
                         job.remote = True
                 jobs.append(job)
 
+        if malformed:
+            logger.warning("JobSpy: skipped %d malformed row(s)", malformed)
         logger.info("JobSpy: fetched %d jobs from %s", len(jobs), sites)
         return jobs
 

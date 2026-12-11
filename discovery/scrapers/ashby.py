@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .base import Scraper, Job, parse_iso
+from .base import Scraper, Job, id_field, parse_iso, parse_records, text_field
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +26,11 @@ def _job_id(j: dict, company_slug: str) -> str:
     Posting URLs look like https://jobs.ashbyhq.com/<slug>/<uuid>[/application],
     so the uuid is the stable per-posting identifier either way.
     """
-    explicit = str(j.get("id") or "").strip()
+    explicit = id_field(j.get("id"))
     if explicit:
         return explicit
     for key in ("jobUrl", "applyUrl"):
-        url = (j.get(key) or "").strip()
+        url = text_field(j.get(key))
         if not url:
             continue
         segments = [s for s in urlparse(url).path.split("/") if s]
@@ -42,11 +42,14 @@ def _job_id(j: dict, company_slug: str) -> str:
 
 
 def _location(j: dict) -> str:
-    location = (j.get("location") or j.get("locationName") or "").strip()
+    location = text_field(j.get("location")) or text_field(j.get("locationName"))
     if location:
         return location
-    postal = (j.get("address") or {}).get("postalAddress") or {}
-    parts = [str(postal.get(k) or "").strip()
+    address = j.get("address")
+    postal = address.get("postalAddress") if isinstance(address, dict) else None
+    if not isinstance(postal, dict):
+        return ""
+    parts = [text_field(postal.get(k))
              for k in ("addressLocality", "addressRegion", "addressCountry")]
     return ", ".join(p for p in parts if p)
 
@@ -77,19 +80,21 @@ class AshbyScraper(Scraper):
             logger.warning("%s: Ashby returned non-JSON", company_name)
             return []
 
-        jobs_raw = data.get("jobs") or []
-        jobs: list[Job] = []
-        for j in jobs_raw:
+        if not isinstance(data, dict):
+            logger.warning("%s: unexpected Ashby response shape", company_name)
+            return []
+
+        def parse(j: dict) -> Optional[Job]:
             job_id = _job_id(j, company_slug)
             if not job_id:
                 logger.warning("%s: skipping Ashby posting with no id or usable URL: %r",
-                               company_name, (j.get("title") or "")[:60])
-                continue
-            title = (j.get("title") or "").strip()
+                               company_name, text_field(j.get("title"))[:60])
+                return None
+            title = text_field(j.get("title"))
             location = _location(j)
-            url_apply = j.get("jobUrl") or j.get("applyUrl") or ""
+            url_apply = text_field(j.get("jobUrl")) or text_field(j.get("applyUrl"))
             posted_at = parse_iso(j.get("publishedAt") or j.get("publishedDate") or j.get("updatedAt"))
-            description = (j.get("descriptionPlain") or "").strip()
+            description = text_field(j.get("descriptionPlain"))
 
             # workplaceType is authoritative: isRemote is also true for Hybrid.
             # classify_work_mode() reads "hybrid" from the location string, so a
@@ -112,7 +117,7 @@ class AshbyScraper(Scraper):
                 elif "remote" in location.lower():
                     remote = True
 
-            jobs.append(Job(
+            return Job(
                 id=f"ashby:{company_slug}:{job_id}",
                 company=company_name,
                 company_slug=company_slug,
@@ -124,5 +129,6 @@ class AshbyScraper(Scraper):
                 posted_at=posted_at,
                 description_text=description,
                 raw=j,
-            ))
-        return jobs
+            )
+
+        return parse_records(data.get("jobs"), parse, company_name, "Ashby")

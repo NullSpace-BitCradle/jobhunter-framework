@@ -1,5 +1,7 @@
 # Python
 venv/
+.venv/
+.ruff_cache/
 __pycache__/
 *.pyc
 *.pyo
@@ -22,10 +24,20 @@ __pycache__/
 Master_Career_Document*.md
 Job_Description-*.md
 applications.md
+applications.md.bak
+applications.md.*.bak
+applications.md.lock
+applications.md.lock.*
+applications.md.txn/
+*.md.txn/
+.tracker-txn/
 /output/
+/jobs/
 
-# Session-specific PRDs and review docs (per-application work dirs)
-MEMORY/
+# Generated resumes and cover letters. Shipped templates and the example stay tracked.
+*.tex
+!templates/*.tex
+!examples/*.tex
 *.pdf
 *.aux
 *.log
@@ -34,44 +46,12 @@ MEMORY/
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+Resume-*.txt
+CoverLetter-*.txt
 
-# Keep the shipped LaTeX templates tracked
-!templates/*.tex
+# User-local Claude Code settings. Shared project files stay tracked.
+**/settings.local.json
 
 # OS
 .DS_Store
 Thumbs.db
-
-# Claude Code sandbox-injected files. The sandbox auto-creates several 0-byte
-# or character-device files at runtime that should never be tracked:
-#   - .claude/settings.json, settings.local.json, skills (character devices)
-#   - .gitmodules (ext4 mount point, not a real submodule file)
-#   - Node/Bun/npm scaffolding (empty package.json, lockfiles, rc files) that
-#     gets re-dropped into project dirs even after deletion
-#   - Shell rc files, IDE dirs, MCP config, and misc dotfiles the sandbox drops
-#     as read-only 0-byte decoys to prevent tool escape to the user's real home
-**/settings.json
-**/settings.local.json
-.claude/skills
-discovery/.claude/
-/.gitmodules
-/.bash_profile
-/.bashrc
-/.gitconfig
-/.idea
-/.mcp.json
-/.profile
-/.ripgreprc
-/.vscode
-/.zprofile
-/.zshrc
-/scripts
-/discovery/.gitmodules
-/discovery/.npmrc
-/discovery/.yarnrc
-/discovery/.yarnrc.yml
-/discovery/bunfig.toml
-/discovery/package.json
-/discovery/package-lock.json
-/discovery/pnpm-lock.yaml
-/discovery/yarn.lock

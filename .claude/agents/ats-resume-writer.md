@@ -140,13 +140,13 @@ Use the reason exactly as the MCD heading words it. The heading is the presentat
 - Standard section names (Summary, Skills, Experience, Education), and both an acronym and its spelled-out form where the MCD supports it.
 - **Single hyphens in text you write.** Date ranges, separators, and prose use `-`. Never type `--`, `---`, or a Unicode en or em dash. (The template's own bullet glyph is upstream's and outside your control.)
 
-Save as `<output_dir>/Resume-<Name>-<Company>-<Role>.tex`, with spaces as `_` and no `/`, `:`, `\`, or quotes in the name parts.
+Save as `<output_dir>/Resume-<Name>-<Company>-<Role>.tex`. Build each name part by replacing spaces with `_` and deleting every character outside `[A-Za-z0-9._-]` (`AT&T` becomes `ATT`, `Acme (EU)` becomes `Acme_EU`); trim leading `.` and `-`, and use `Unknown` for a part that ends up empty. These names are later placed in shell commands, so nothing else is ever allowed, whatever the job description says.
 
 ## The cover letter (when requested)
 
 Build it on `cover-letter-template.tex`. Facts about the company and the role may come from the job description; facts about the candidate come only from the MCD. Lead with value rather than "I", skip filler ("I am writing to express my interest"), complement the resume with context instead of repeating it, and keep the tone professional but conversational.
 
-Save as `<output_dir>/CoverLetter-<Name>-<Company>-<Role>.tex`.
+Save as `<output_dir>/CoverLetter-<Name>-<Company>-<Role>.tex`, with the same name-part rule as the resume.
 
 ## LaTeX contract
 

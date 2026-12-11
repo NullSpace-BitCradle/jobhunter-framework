@@ -20,7 +20,7 @@ need to use the same function, keyed by the same ATS pattern list.
 """
 import re
 from typing import Iterable, Optional
-from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+from urllib.parse import urlparse, urlunparse, parse_qs, parse_qsl, urlencode
 
 
 # ---------------------------------------------------------------------------
@@ -28,39 +28,128 @@ from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 # Order matters: more-specific patterns (api.*) come before general (jobs.*).
 # ---------------------------------------------------------------------------
 
-_ATS_URL_PATTERNS: list[tuple[re.Pattern, str]] = [
-    # Greenhouse: boards.greenhouse.io/foo, job-boards.greenhouse.io/foo,
-    # boards-api.greenhouse.io/v1/boards/foo
-    (re.compile(r"(?:job-)?boards(?:-api)?\.greenhouse\.io/(?:v\d+/boards/)?([a-zA-Z0-9_.-]+?)(?:/|$)"), "greenhouse"),
-    # Lever
-    (re.compile(r"api\.lever\.co/v\d+/postings/([a-zA-Z0-9_.-]+?)(?:/|$)"), "lever"),
-    (re.compile(r"jobs\.lever\.co/([a-zA-Z0-9_.-]+?)(?:/|$)"), "lever"),
+#
+# Each entry is (exact https host, ats name, path regex). The regex is matched
+# against the URL *path* only (never the host or query string) and its single
+# group captures the slug. Hosts are compared exactly, so
+# `https://evil.example/jobs.lever.co/acme` and `https://jobs.lever.co.evil.example/acme`
+# do not match.
+_SLUG_PATH = re.compile(r"/([^/]+)")
+_GH_API_PATH = re.compile(r"/v\d+/boards/([^/]+)")
+_LEVER_API_PATH = re.compile(r"/v\d+/postings/([^/]+)")
+
+_ATS_HOSTS: list[tuple[str, str, re.Pattern]] = [
+    # Greenhouse: boards.greenhouse.io/foo, job-boards.greenhouse.io/foo (plus
+    # the .eu. regional hosts), boards-api.greenhouse.io/v1/boards/foo
+    ("boards.greenhouse.io", "greenhouse", _SLUG_PATH),
+    ("job-boards.greenhouse.io", "greenhouse", _SLUG_PATH),
+    ("boards.eu.greenhouse.io", "greenhouse", _SLUG_PATH),
+    ("job-boards.eu.greenhouse.io", "greenhouse", _SLUG_PATH),
+    ("boards-api.greenhouse.io", "greenhouse", _GH_API_PATH),
+    ("boards-api.eu.greenhouse.io", "greenhouse", _GH_API_PATH),
+    # Lever (global and EU)
+    ("api.lever.co", "lever", _LEVER_API_PATH),
+    ("api.eu.lever.co", "lever", _LEVER_API_PATH),
+    ("jobs.lever.co", "lever", _SLUG_PATH),
+    ("jobs.eu.lever.co", "lever", _SLUG_PATH),
     # Ashby
-    (re.compile(r"api\.ashbyhq\.com/posting-api/job-board/([a-zA-Z0-9_.-]+?)(?:/|$)"), "ashby"),
-    (re.compile(r"jobs\.ashbyhq\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "ashby"),
+    ("api.ashbyhq.com", "ashby", re.compile(r"/posting-api/job-board/([^/]+)")),
+    ("jobs.ashbyhq.com", "ashby", _SLUG_PATH),
     # SmartRecruiters
-    (re.compile(r"api\.smartrecruiters\.com/v\d+/companies/([a-zA-Z0-9_.-]+?)(?:/|$)"), "smartrecruiters"),
-    (re.compile(r"jobs\.smartrecruiters\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "smartrecruiters"),
-    # Workable
-    (re.compile(r"apply\.workable\.com/([a-zA-Z0-9_.-]+?)(?:/|$)"), "workable"),
+    ("api.smartrecruiters.com", "smartrecruiters", re.compile(r"/v\d+/companies/([^/]+)")),
+    # The apply redirect carries the company after /oneclick-ui/company/.
+    ("jobs.smartrecruiters.com", "smartrecruiters", re.compile(r"/oneclick-ui/company/([^/]+)")),
+    ("jobs.smartrecruiters.com", "smartrecruiters", _SLUG_PATH),
+    ("careers.smartrecruiters.com", "smartrecruiters", _SLUG_PATH),
+    # Workable: the widget API path first, then apply.workable.com/<slug>/...
+    # (the slugless short link apply.workable.com/j/<code> has no slug).
+    ("apply.workable.com", "workable", re.compile(r"/api/v\d+/(?:widget/)?accounts/([^/]+)")),
+    ("apply.workable.com", "workable", _SLUG_PATH),
 ]
 
 # Slugs that look like path segments of the ATS itself, not company slugs.
-# Filter these out to avoid false positives.
-_SLUG_FALSE_POSITIVES = {"embed", "v1", "v2", "api", "boards", "jobs", "postings"}
+# Filter these out to avoid false positives. Compared case-insensitively.
+_SLUG_FALSE_POSITIVES = {
+    "embed", "api", "boards", "jobs", "postings", "j",
+    # ATS UI / auth / static paths that sit where a slug would
+    "oneclick-ui", "signin", "sign-in", "login", "logout", "signup", "oauth",
+    "static", "assets",
+}
+
+# API version segments (v0, v1, v3, ...) are never company slugs.
+_VERSION_SEGMENT = re.compile(r"v\d+", re.IGNORECASE)
+
+# Dotted slugs are real ("cal.com"), but a trailing file extension means a
+# static asset at the host root (embed.js, robots.txt, sitemap.xml).
+_ASSET_EXTENSIONS = frozenset({
+    "js", "mjs", "css", "map", "ico", "txt", "xml", "html", "htm", "json",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "webmanifest", "woff", "woff2", "ttf", "pdf",
+})
+
+# Greenhouse embed URLs carry the board in the query: /embed/job_app?for=<slug>
+_GREENHOUSE_EMBED_HOSTS = frozenset({
+    "boards.greenhouse.io", "job-boards.greenhouse.io",
+    "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io",
+})
+
+# A slug or posting id is spliced into API URLs and written into digests and
+# YAML snippets, so only this character set is ever accepted. Real orgs use
+# domain-style slugs ("cal.com", "box.com"), so single dots between
+# alphanumeric runs are fine; ".", "..", leading/trailing dots, separators,
+# whitespace and control characters are not.
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+
+def is_safe_ats_id(value: object) -> bool:
+    """True when `value` is a str of letters, digits, '_' and '-', optionally
+    joined by single interior dots ("cal.com")."""
+    return isinstance(value, str) and _SAFE_ID_RE.fullmatch(value) is not None
+
+
+def _is_slug_candidate(slug: str) -> bool:
+    low = slug.lower()
+    return (
+        low not in _SLUG_FALSE_POSITIVES
+        and _VERSION_SEGMENT.fullmatch(low) is None
+        and not ("." in low and low.rsplit(".", 1)[-1] in _ASSET_EXTENSIONS)
+        and is_safe_ats_id(slug)
+    )
 
 
 def detect_ats_from_url(url: Optional[str]) -> Optional[tuple[str, str]]:
-    """Return (ats_name, slug) if URL matches a known ATS pattern, else None."""
-    if not url:
+    """Return (ats_name, slug) if URL is an https URL on a known ATS host, else None.
+
+    The URL is parsed (not regex-searched), so query strings such as
+    `?utm_source=x` and trailing slashes are fine, while look-alike hosts,
+    userinfo/port tricks, plain http, `..` slugs and odd characters are rejected.
+    """
+    if not url or not isinstance(url, str):
         return None
-    for pattern, ats in _ATS_URL_PATTERNS:
-        m = pattern.search(url)
-        if m:
-            slug = m.group(1)
-            if slug in _SLUG_FALSE_POSITIVES:
-                continue
-            return ats, slug
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    # netloc must be exactly the host: no userinfo, no port.
+    host = parsed.netloc.lower()
+    for ats_host, ats, path_re in _ATS_HOSTS:
+        if host != ats_host:
+            continue
+        m = path_re.match(parsed.path)
+        if not m:
+            continue
+        slug = m.group(1)
+        if not _is_slug_candidate(slug):
+            continue
+        return ats, slug
+    if host in _GREENHOUSE_EMBED_HOSTS and parsed.path.lower().startswith("/embed/"):
+        try:
+            board = (parse_qs(parsed.query).get("for") or [""])[0]
+        except ValueError:
+            board = ""
+        if _is_slug_candidate(board):
+            return "greenhouse", board
     return None
 
 
@@ -176,6 +265,7 @@ def canonical_url(primary: Optional[str], candidates: Optional[Iterable[str]] = 
 
 __all__ = [
     "detect_ats_from_url",
+    "is_safe_ats_id",
     "normalize_url",
     "canonical_url",
 ]

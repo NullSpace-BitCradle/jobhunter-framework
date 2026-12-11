@@ -77,7 +77,9 @@ match_rules:
 # Runs alongside the ATS scrapers to catch postings not on direct company boards.
 # Cross-source dedup ensures the same role isn't listed twice.
 jobspy:
-  enabled: true
+  # Off by default. LinkedIn and Indeed prohibit scraping in their terms of
+  # service; enable this only if you accept that risk (see the README).
+  enabled: false
   sites:
     - linkedin
     # - indeed

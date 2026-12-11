@@ -44,7 +44,7 @@ If you set `jobspy.enabled: false` (recommended for compliance), you lose covera
 python3 -m pytest --ignore=tests/test_jobspy.py -q
 ```
 
-The 300 non-JobSpy tests are fully independent of JobSpy.
+All non-JobSpy tests are fully independent of JobSpy.
 
 ## The MCD interview can hallucinate prompts on cold start
 

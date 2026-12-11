@@ -26,9 +26,11 @@ Thanks for the interest. Reading this means you might be about to spend your tim
 - Run the existing suite locally and confirm it still passes:
   ```bash
   cd discovery
-  pip install -r requirements-dev.txt
-  python3 -m pytest -q      # Windows: py -3 -m pytest -q
+  pip install -r requirements.lock     # pinned set, the one CI installs
+  python3 -m pytest -q                 # Windows: py -3 -m pytest -q
+  cd .. && ruff check discovery        # lint gate (config: ruff.toml), also run in CI
   ```
+  `requirements.lock` gives a reproducible install and matches CI. For a looser dev install that floats within the ranges, use `pip install -r requirements-dev.txt` instead. The lock is generated from `requirements-dev.txt` (`uv pip compile --universal --python-version 3.10 -o requirements.lock requirements-dev.txt`); regenerate it when you change a dependency rather than editing pins by hand.
 - Follow the hyphens-only convention. The framework refuses em-dashes, en-dashes, and double-hyphens in generated output; the repo itself is held to the same standard.
 - If you touch a scraper, note the ATS / board version you tested against in the PR description. The aggregator path (JobSpy) breaks regularly when LinkedIn / Indeed change their HTML.
 

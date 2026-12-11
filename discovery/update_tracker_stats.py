@@ -3,7 +3,12 @@ Keep the stats line at the top of applications.md in sync with the actual row
 counts per section.
 
 Idempotent: inserts the stats line if absent, updates it if present. Safe to
-run from a PostToolUse hook after any Edit/Write on the tracker.
+run from a PostToolUse hook after any Edit/Write on the tracker. It changes
+only the stats line, and skips the write (exit 0, with a warning) while the
+tracker has a line that looks like a row but is not read as one, since the
+counts would be wrong. It does not settle interrupted file transactions: it
+never touches files, and every line it does not own (the transaction commit
+marker included) is written back unchanged.
 
 Stats line format:
     **Current state:** Queued N | In Process N | Rejected N | Declined N | **Total N** | Updated YYYY-MM-DD
@@ -23,6 +28,17 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
+
+# Section names, the stats-line pattern and row parsing come from tracker.py so
+# this hook cannot drift from the schema the commands write with. Running this
+# file as a script puts discovery/ on sys.path, so the plain import resolves.
+from fsutil import atomic_write_text
+from tracker import (
+    SECTIONS, STATS_LINE_RE, TrackerError, iter_tracker_rows, scan_lines, split_lines, tracker_lock,
+)
+
+# A hook waits at most this long for a tracker.py writer, then skips.
+LOCK_TIMEOUT_SECONDS = 2.0
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -60,29 +76,15 @@ def _resolve_tracker_path() -> Path:
 
 TRACKER_PATH = _resolve_tracker_path()
 
-# Section header positions we care about
-SECTION_NAMES = ("Queued", "In Process", "Rejected", "Declined")
-SECTION_HEADER_RE = re.compile(r"^## (Queued|In Process|Rejected|Declined)\s*$")
-DATA_ROW_RE = re.compile(r"^\|\s*(?:\d{4}-\d{2}-\d{2}|unknown)\b")
-STATS_LINE_RE = re.compile(r"^\*\*Current state:\*\*")
 STATUS_LEGEND_RE = re.compile(r"^## Status legend\s*$")
 
 
 def count_by_section(lines: list[str]) -> dict[str, int]:
-    """Walk the file, tracking which named section we are in, and count rows."""
-    counts = {name: 0 for name in SECTION_NAMES}
-    current: str | None = None
-    for line in lines:
-        m = SECTION_HEADER_RE.match(line)
-        if m:
-            current = m.group(1)
-            continue
-        if line.startswith("## "):
-            # Entered some other section (e.g. Status legend, Section routing)
-            current = None
-            continue
-        if current and DATA_ROW_RE.match(line):
-            counts[current] += 1
+    """Count tracker rows per named section with tracker.py's row parser."""
+    counts = {name: 0 for name in SECTIONS}
+    for row in iter_tracker_rows("\n".join(lines)):
+        if row.section in counts:
+            counts[row.section] += 1
     return counts
 
 
@@ -145,11 +147,33 @@ def main() -> int:
         print(f"Tracker not found at {TRACKER_PATH}", file=sys.stderr)
         return 2
 
-    text = TRACKER_PATH.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    counts = count_by_section(lines)
-
     if args.check:
+        return _update(check=True)
+    # Same lock as every tracker.py writer, so this hook never lands between a
+    # CLI command's read and its save. A hook must not stall the session: if a
+    # writer holds the lock, skip (that writer refreshes the stats line itself).
+    try:
+        with tracker_lock(TRACKER_PATH, LOCK_TIMEOUT_SECONDS):
+            return _update(check=False)
+    except TrackerError as e:
+        print(f"update_tracker_stats: skipped, {e}", file=sys.stderr)
+        return 0
+
+
+def _update(*, check: bool) -> int:
+    text = TRACKER_PATH.read_text(encoding="utf-8")
+    # Split on \n only: str.splitlines() would also break a cell holding
+    # U+2028, U+0085 or a form feed, and the write would split that row.
+    lines = split_lines(text)
+    counts = count_by_section(lines)
+    problems = scan_lines(lines)[1]
+    if problems:
+        print(f"update_tracker_stats: skipped, {TRACKER_PATH} has {len(problems)} line(s) that look "
+              "like rows but are not read as rows:\n  " + "\n  ".join(problems), file=sys.stderr)
+        if not check:
+            return 0
+
+    if check:
         print(format_stats_line(counts))
         return 0
 
@@ -164,7 +188,7 @@ def main() -> int:
         # No change (line already identical) - skip write to keep mtime clean
         return 0
 
-    TRACKER_PATH.write_text(new_text, encoding="utf-8")
+    atomic_write_text(TRACKER_PATH, new_text)
     return 0
 
 

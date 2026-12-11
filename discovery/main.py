@@ -22,18 +22,21 @@ from pathlib import Path
 import yaml
 
 from scrapers.base import Job
+from scrapers.base import GONE_FLAG, RETRY_FLAG
 from scrapers.greenhouse import GreenhouseScraper
 from scrapers.lever import LeverScraper
 from scrapers.ashby import AshbyScraper
 from scrapers.smartrecruiters import SmartRecruitersScraper
 from scrapers.workable import WorkableScraper
 from scrapers.jobspy import JobspyScraper
-from dedup import deduplicate_cross_source, normalize_company, normalize_title
+from dedup import deduplicate_cross_source, is_remote_posting, normalize_company, normalize_title
 from url_utils import normalize_url
+from url_utils import is_safe_ats_id
 from fsutil import (
     StateFileError, atomic_write_json, keep_backup, load_json_object, write_new_text,
 )
 import candidates as candidates_mod
+import tracker as tracker_mod
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent      # discovery/
@@ -118,6 +121,10 @@ def resolve_paths(framework_config: dict) -> tuple[Path, Path, Path]:
 
 SEEN_ID_MAX_AGE_DAYS = 60
 SEEN_ID_MAX_COUNT = 50000
+# Deferred-description retry state is tiny and short-lived: a deferred job is
+# re-stamped every run, so an entry older than this belongs to a vanished posting.
+RETRY_MAX_AGE_DAYS = 30
+RETRY_MAX_COUNT = 5000
 
 # (Company, normalized-title) pairs declined this many times in the applications
 # tracker get auto-filtered at discovery time. Each new posting of a repeated
@@ -137,43 +144,12 @@ BOARD_DESCRIPTIONS_FILENAME = "board-descriptions.json"
 # Dry runs write `dryrun-*.md` and are deliberately NOT matched here.
 DIGEST_NAME_RE = re.compile(r"^digest-(\d{4}-\d{2}-\d{2})(?:-\d{6}(?:_\d+)?)?\.md$")
 
-# Matches a tracker row where the first cell is an ISO date (YYYY-MM-DD). Robust
-# against year boundaries and accidental text that happens to start with "| 20".
-_TRACKER_DATE_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\b")
-
-# Terminal statuses used as the durable discovery skip-list. The canonical
-# spelling is `withdrew` (matching README, CLAUDE.md, applications.template.md,
-# /decline, and every row set by slash commands). `withdrawn` is tolerated as
-# a historical alias so tracker files hand-edited before the 4-section
-# restructure don't silently drop from the skip-list.
-_TRACKER_TERMINAL_STATUSES = {"withdrew", "withdrawn", "rejected", "declined_anti_target"}
-
-# Valid tracker statuses for reference and filtering. Ordered by state-machine
-# position (first = earliest, last = terminal). Both `withdrew` (canonical) and
-# `withdrawn` (legacy alias) are accepted.
-_TRACKER_ALL_STATUSES = {
-    "queued", "applied", "ack", "screen", "interview", "offer",
-    "rejected", "withdrew", "withdrawn", "declined_anti_target",
-}
-
-
-def _parse_tracker_header(lines: list[str]) -> dict[str, int] | None:
-    """Find the markdown table header and return {column_name: index}.
-
-    Returns None if the header isn't found. Column names are lowercased and
-    stripped so callers can do case-insensitive lookups.
-    """
-    for line in lines:
-        if not line.startswith("|") or "---" in line:
-            continue
-        cells = [c.strip().lower() for c in line.split("|")]
-        # Header cells include leading/trailing empties from `|...|`; drop them
-        cells_nonempty = [c for c in cells if c]
-        if "status" in cells_nonempty and "url" in cells_nonempty:
-            # Return index map using the full split (including empty sentinel cells)
-            # so indices line up with data-row cells produced by the same `split("|")`.
-            return {name: idx for idx, name in enumerate(cells) if name}
-    return None
+# The tracker schema (statuses, sections, columns) and its escape-aware row
+# parser live in tracker.py. These aliases keep the old names importable.
+# Terminal statuses are the durable discovery skip-list; `withdrawn` is
+# tolerated as a legacy alias of the canonical `withdrew`.
+_TRACKER_TERMINAL_STATUSES = set(tracker_mod.TERMINAL_STATUSES)
+_TRACKER_ALL_STATUSES = set(tracker_mod.ALL_STATUSES)
 
 
 def load_tracker_urls(
@@ -186,38 +162,16 @@ def load_tracker_urls(
     a set, returns only URLs in rows whose status matches. Always normalizes
     URLs so tracking-param drift doesn't defeat equality checks.
 
-    Uses header-based column lookup so tracker schema changes don't silently
-    break the parser.
+    Rows come from tracker.iter_tracker_rows (header-based, escape-aware).
     """
     if not applications_file or not applications_file.exists():
         return set()
     urls: set[str] = set()
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            logging.warning("Applications tracker %s: no header row found", applications_file)
-            return set()
-        status_idx = header.get("status")
-        url_idx = header.get("url")
-        if status_idx is None or url_idx is None:
-            logging.warning("Applications tracker %s: missing Status or URL column", applications_file)
-            return set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if statuses is not None and row.status not in statuses:
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, url_idx):
-                continue
-            status = cells[status_idx].lower()
-            if statuses is not None and status not in statuses:
-                continue
-            url = cells[url_idx]
-            # Strip markdown auto-link wrappers (<url>) and link syntax ([text](url))
-            url = url.strip().strip("<>")
-            if url.startswith("[") and "](" in url and url.endswith(")"):
-                url = url.split("](", 1)[1].rstrip(")")
-            normalized = normalize_url(url)
+            normalized = normalize_url(row.url)
             if normalized:
                 urls.add(normalized)
     except Exception as e:
@@ -252,37 +206,17 @@ def load_tracker_identity_keys(
     urls: set[str] = set()
     pairs: set[tuple[str, str]] = set()
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            return set(), set()
-        status_idx = header.get("status")
-        url_idx = header.get("url")
-        company_idx = header.get("company")
-        role_idx = header.get("role")
-        if any(i is None for i in (status_idx, url_idx, company_idx, role_idx)):
-            return set(), set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if statuses is not None and row.status not in statuses:
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, url_idx, company_idx, role_idx):
-                continue
-            status = cells[status_idx].lower()
-            if statuses is not None and status not in statuses:
-                continue
-            # URL
-            url = cells[url_idx].strip().strip("<>")
-            if url.startswith("[") and "](" in url and url.endswith(")"):
-                url = url.split("](", 1)[1].rstrip(")")
-            normalized = normalize_url(url)
+            normalized = normalize_url(row.url)
             if normalized:
                 urls.add(normalized)
             # Company + Role pair (title normalized to fold regional/work-arrangement
             # suffixes like " - Remote" or "(remote)" so backfill can match the bare
             # tracker title against suffix-decorated digest variants of the same role).
-            company = cells[company_idx]
-            role = cells[role_idx]
+            company = row.company
+            role = row.role
             if company and role:
                 pairs.add((normalize_company(company), normalize_title(role)))
     except Exception as e:
@@ -314,25 +248,11 @@ def load_repeat_decline_pairs(
         return set()
     counts: dict[tuple[str, str], int] = {}
     try:
-        lines = applications_file.read_text(encoding="utf-8").splitlines()
-        header = _parse_tracker_header(lines)
-        if not header:
-            return set()
-        status_idx = header.get("status")
-        company_idx = header.get("company")
-        role_idx = header.get("role")
-        if any(i is None for i in (status_idx, company_idx, role_idx)):
-            return set()
-        for line in lines:
-            if not _TRACKER_DATE_ROW.match(line):
+        for row in tracker_mod.iter_tracker_rows(applications_file):
+            if row.status != "declined_anti_target":
                 continue
-            cells = [c.strip() for c in line.split("|")]
-            if len(cells) <= max(status_idx, company_idx, role_idx):
-                continue
-            if cells[status_idx].lower() != "declined_anti_target":
-                continue
-            company = cells[company_idx]
-            role = cells[role_idx]
+            company = row.company
+            role = row.role
             if not company or not role:
                 continue
             key = (normalize_company(company), normalize_title(role))
@@ -437,6 +357,24 @@ def save_state(state: dict, state_file: Path) -> None:
             fresh = dict(sorted_items[:SEEN_ID_MAX_COUNT])
         state["seen_ids"] = fresh
 
+    # Per-job detail-fetch retry counts: an id that was marked seen is resolved,
+    # so its count is dropped; entries not re-stamped within
+    # RETRY_MAX_AGE_DAYS belong to postings that vanished; garbled entries are
+    # dropped rather than trusted; and the newest RETRY_MAX_COUNT are kept.
+    retries = state.get("description_retries")
+    if isinstance(retries, dict):
+        seen_now = state.get("seen_ids") if isinstance(state.get("seen_ids"), dict) else {}
+        retry_cutoff = (now - timedelta(days=RETRY_MAX_AGE_DAYS)).isoformat()
+        live = {
+            k: v for k, v in retries.items()
+            if isinstance(v, dict) and isinstance(v.get("at"), str) and v["at"] >= retry_cutoff
+            and k not in seen_now
+        }
+        if len(live) > RETRY_MAX_COUNT:
+            newest = sorted(live.items(), key=lambda kv: kv[1]["at"], reverse=True)
+            live = dict(newest[:RETRY_MAX_COUNT])
+        state["description_retries"] = live
+
     # Keep the previous good state as seen-jobs.json.bak, then replace the
     # file atomically so a crash mid-write can never leave a truncated state.
     keep_backup(state_file)
@@ -523,8 +461,8 @@ def match_location(job: Job, rules: dict) -> bool:
     loc_lower = (job.location or "").lower()
 
     # First: must be remote - OR match the local on-site allow regex.
-    is_remote = job.remote is True or "remote" in loc_lower
-    if not is_remote:
+    # (is_remote_posting is shared with cross-source dedup.)
+    if not is_remote_posting(job):
         local_pattern = rules.get("local_location_regex")
         if local_pattern:
             try:
@@ -691,8 +629,7 @@ def explain_match_rejection(job: Job, rules: dict) -> str | None:
 
     if rules.get("require_remote", False):
         loc_lower = (job.location or "").lower()
-        is_remote = job.remote is True or "remote" in loc_lower
-        if not is_remote:
+        if not is_remote_posting(job):
             local_pattern = rules.get("local_location_regex")
             if local_pattern:
                 try:
@@ -750,13 +687,27 @@ def fetch_all_jobs(companies: dict, verify_mode: bool = False) -> list[Job]:
     return all_jobs
 
 
-def enrich_description(job: Job) -> bool:
+def company_timeouts(companies: dict) -> dict[tuple[str, str], int | float]:
+    """{(ats, slug): timeout} for every company with a per-company `timeout`."""
+    out: dict[tuple[str, str], int | float] = {}
+    for _tier, entry in iter_company_entries(companies):
+        if not isinstance(entry, dict):
+            continue
+        timeout = entry.get("timeout")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            out[(str(entry.get("ats")), str(entry.get("slug")))] = timeout
+    return out
+
+
+def enrich_description(job: Job, timeout: int | float | None = None) -> bool:
     """Fetch a missing job description from the job's own ATS, if that ATS needs it.
 
     Scrapers flag such jobs with `raw["description_pending"]` (SmartRecruiters'
-    list endpoint returns summaries only). Returns True when a description was
-    filled in. One network call per job, so callers invoke it only after the
-    cheap title/location filters have passed.
+    list endpoint returns summaries only). `timeout` is the company's configured
+    timeout, so a slow tenant gets the same allowance for the detail fetch as for
+    the list fetch. Returns True when a description was filled in. One network
+    call per job, so callers invoke it only after the cheap title/location
+    filters have passed.
     """
     if job.description_text or not (job.raw or {}).get("description_pending"):
         return False
@@ -764,10 +715,148 @@ def enrich_description(job: Job) -> bool:
     if scraper is None:
         return False
     try:
-        return bool(scraper.enrich_job(job))
+        if timeout is None:
+            return bool(scraper.enrich_job(job))
+        return bool(scraper.enrich_job(job, timeout=timeout))
     except Exception as e:  # never let one flaky detail call abort the scan
         logging.warning("%s: could not fetch description: %s", job.company, e)
+        job.raw = {**(job.raw or {}), RETRY_FLAG: True}
         return False
+
+
+# A transient detail-fetch failure defers a job; after this many failed runs
+# (counting the one that hit the limit) the job is surfaced tagged unverified
+# instead of being deferred forever.
+DESCRIPTION_RETRY_LIMIT = 3
+RETRY_STATE_KEY = "description_retries"
+UNVERIFIED_FLAG = "description_unverified"
+UNVERIFIED_NOTE = "description unavailable; clearance and certification filters could not be applied"
+
+
+def collapse_matched_variants(results: list) -> list:
+    """Keep one matched row per apply URL, then per (company, title, remote?).
+
+    Cross-source dedup is deliberately conservative (it only drops a board copy
+    that is clearly the same posting), so this is where the remaining
+    board/ATS twins meet. Matched rows with the same non-empty normalized apply
+    URL are one requisition whatever their location text says (an Ashby
+    "(Hybrid)" copy and its JobSpy copy), so they collapse first. The rest
+    collapse per company + normalized title + `is_remote_posting`: a Boston
+    on-site role is not the Remote-US one, so those stay separate.
+    Among copies of one key: a verified copy always beats an UNVERIFIED one (a
+    description-less ATS copy never outranks a board copy whose description was
+    checked), then a direct ATS copy beats a board copy (richer description,
+    direct apply link), then the higher score wins. Unmatched rows pass through.
+    """
+    def rank(tup) -> tuple:
+        score, job, _, _ = tup[:4]
+        return (not (job.raw or {}).get(UNVERIFIED_FLAG), job.source != "board", score)
+
+    def keep_best(rows: list, key_of) -> list:
+        best: dict = {}
+        for tup in rows:
+            key = key_of(tup[1])
+            if key not in best or rank(best[key]) < rank(tup):
+                best[key] = tup
+        return list(best.values())
+
+    collapsed = [tup for tup in results if not tup[2]]
+    matched = [tup for tup in results if tup[2]]
+    with_url = [tup for tup in matched if normalize_url(tup[1].url or "")]
+    no_url = [tup for tup in matched if not normalize_url(tup[1].url or "")]
+    survivors = keep_best(with_url, lambda job: normalize_url(job.url)) + no_url
+    collapsed.extend(keep_best(
+        survivors,
+        lambda job: (normalize_company(job.company or ""), normalize_title(job.title), is_remote_posting(job))))
+    return collapsed
+
+
+def description_missing(job: Job) -> bool:
+    """True when the job still has no description although its ATS needs one."""
+    return bool(not job.description_text and (job.raw or {}).get("description_pending"))
+
+
+def filters_read_description(filters: dict) -> bool:
+    """True when at least one anti-target rule reads the job description.
+
+    A missing description only matters (defer, fail closed) when there is a
+    description rule that could not run; with none configured, every other ATS
+    surfaces an empty-description job, and so does this one."""
+    patterns = (filters or {}).get("anti_target_patterns") or {}
+    if not isinstance(patterns, dict):
+        return False
+    return any(
+        isinstance(rule, dict) and (rule.get("description_contains_any") or rule.get("description_contains_all"))
+        for rule in patterns.values()
+    )
+
+
+def retry_count(retries: dict, job_id: str) -> int:
+    """Failed detail fetches recorded for `job_id` in earlier runs (0 if none/garbled)."""
+    entry = retries.get(job_id)
+    count = entry.get("count") if isinstance(entry, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+
+
+def description_fetch_pending_retry(job: Job) -> bool:
+    """True when a description is still missing because the last detail fetch
+    failed transiently (timeout, 5xx, 429, bad JSON) and is worth retrying."""
+    return bool(
+        not job.description_text
+        and (job.raw or {}).get("description_pending")
+        and (job.raw or {}).get(RETRY_FLAG)
+    )
+
+
+# One digest format, shared by `write_digest` and `parse_digest_matches`.
+# Matched jobs sit under a `## <company tier>` heading named after whatever tier
+# the job's companies.yaml entry lives in (`tier_1_saas`, `priority_companies`,
+# any user-defined tier) or `board_match`. The only other `##` headings a digest
+# carries are the two below, so a heading is a match section unless it is one
+# of them. (The parser used to accept only names starting with "tier_", which
+# silently dropped every match filed under a configured tier like
+# `priority_companies` from /backfill.)
+#
+# Digests written by this version say so explicitly: a header marker
+# (DIGEST_FORMAT_MARKER) declares that match sections are marked, and each match
+# section carries MATCH_SECTION_MARKER on the line after its heading. The parser
+# then reads ONLY marked sections and never guesses from heading text. Digests
+# without the header marker (older files on disk) fall back to the heading
+# deny-list below. Untrusted text is single-lined into `###` / `- **` lines and
+# `## ` headings only, so a scraped field cannot forge a marker line.
+DIGEST_FORMAT_MARKER = "<!-- jobhunter-digest: explicit-sections -->"
+MATCH_SECTION_MARKER = "<!-- jobhunter-section: match -->"
+SKIPPED_SECTION_HEADING = "Skipped (Anti-Target Lanes)"
+CANDIDATES_SECTION_HEADING = "Candidate companies (not yet in companies.yaml)"
+NON_MATCH_SECTION_HEADINGS = (
+    SKIPPED_SECTION_HEADING,
+    CANDIDATES_SECTION_HEADING,
+    # Headings of the manual-ingest digest, which has no tier sections.
+    "Anti-target hits",
+    "Filtered (no match)",
+    "Previously declined in tracker",
+    "New candidate companies",
+    "Skipped (malformed entries)",
+)
+_NON_MATCH_FOLDED = frozenset(h.casefold() for h in NON_MATCH_SECTION_HEADINGS)
+
+_CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
+def is_match_section(heading: str) -> bool:
+    """True when a digest's `## heading` introduces matched jobs."""
+    name = heading.strip().casefold()
+    return bool(name) and name not in _NON_MATCH_FOLDED
+
+
+def one_line(value: object) -> str:
+    """Collapse untrusted text onto a single line for a digest or YAML snippet.
+
+    Newlines (and other control / line-break characters) in a company name,
+    title or slug would otherwise let a scraped record start its own markdown
+    heading or list item, or forge a `## tier` section the backfill parser trusts.
+    """
+    return " ".join(_CONTROL_OR_BREAK_CHARS.sub(" ", str(value if value is not None else "")).split())
 
 
 def write_digest(
@@ -807,6 +896,7 @@ def write_digest(
     lines: list[str] = []
     title_suffix = " (DRY RUN - state not updated)" if dry_run else ""
     lines.append(f"# Job Discovery Digest - {today_str} {stamp[:2]}:{stamp[2:4]}:{stamp[4:6]}{title_suffix}")
+    lines.append(DIGEST_FORMAT_MARKER)
     lines.append("")
     lines.append(f"- **Companies scanned:** {stats['companies_scanned']}")
     lines.append(f"- **Total jobs fetched:** {stats['total_fetched']}")
@@ -822,6 +912,17 @@ def write_digest(
             f"- **Skipped (Company+Role declined {REPEAT_DECLINE_THRESHOLD}+ times):** "
             f"{stats['repeat_decline_filtered']}"
         )
+    if stats.get('deferred_retry'):
+        lines.append(
+            f"- **Deferred (description fetch failed, retried next run):** {stats['deferred_retry']}"
+        )
+    if stats.get('description_unavailable'):
+        lines.append(
+            f"- **Skipped (no description available, clearance/cert filters cannot run):** "
+            f"{stats['description_unavailable']}"
+        )
+    if stats.get('posting_gone'):
+        lines.append(f"- **Skipped (posting no longer available):** {stats['posting_gone']}")
     lines.append("")
 
     if not matches:
@@ -835,25 +936,34 @@ def write_digest(
         ordered_tiers = [t for t in tier_order if t in by_tier] + \
                         [t for t in sorted(by_tier.keys()) if t not in tier_order]
         for tier in ordered_tiers:
-            lines.append(f"## {tier}")
+            # A tier named like a non-match heading would be unreadable to
+            # /backfill; prefix it so every match section round-trips.
+            heading = one_line(tier)
+            if not is_match_section(heading):
+                heading = f"tier: {heading}"
+            lines.append(f"## {heading}")
+            lines.append(MATCH_SECTION_MARKER)
             lines.append("")
             for score, job, _, _ in by_tier[tier]:
                 source_tag = " _(via board)_" if job.source == "board" else ""
-                lines.append(f"### {job.company} - {job.title}{source_tag}")
-                lines.append(f"- **Location:** {job.location or 'unspecified'}")
+                lines.append(f"### {one_line(job.company)} - {one_line(job.title)}{source_tag}")
+                lines.append(f"- **Location:** {one_line(job.location) or 'unspecified'}")
                 if job.posted_at:
                     lines.append(f"- **Posted:** {job.posted_at.date().isoformat()}")
                 lines.append(f"- **Score:** {score}")
-                lines.append(f"- **Apply:** {job.url}")
+                lines.append(f"- **Apply:** {one_line(job.url)}")
+                if (job.raw or {}).get(UNVERIFIED_FLAG):
+                    lines.append(f"- **Note:** {UNVERIFIED_NOTE}")
                 lines.append("")
 
     if skipped_anti:
         lines.append("---")
         lines.append("")
-        lines.append("## Skipped (Anti-Target Lanes)")
+        lines.append(f"## {SKIPPED_SECTION_HEADING}")
         lines.append("")
         reason_counts: dict[str, int] = {}
         for _, _, _, reason in skipped_anti:
+            reason = one_line(reason)
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
         for reason, count in sorted(reason_counts.items(), key=lambda x: -x[1]):
             lines.append(f"- {count}x {reason}")
@@ -863,7 +973,7 @@ def write_digest(
     if candidate_companies:
         lines.append("---")
         lines.append("")
-        lines.append("## Candidate companies (not yet in companies.yaml)")
+        lines.append(f"## {CANDIDATES_SECTION_HEADING}")
         lines.append("")
         lines.append(
             "Board-source companies that keep appearing with relevant matches. "
@@ -871,17 +981,25 @@ def write_digest(
         )
         lines.append("")
         for c in candidate_companies:
-            lines.append(f"### {c.get('display_name', c.get('normalized_name', 'unknown'))}")
-            lines.append(f"- **Matches:** {c.get('total_matches', 0)} | **Cumulative score:** {c.get('total_score', 0)}")
-            first = (c.get('first_seen') or '')[:10] or 'unknown'
-            last = (c.get('last_seen') or '')[:10] or 'unknown'
+            # display_name / slug come from scraped board data persisted in
+            # candidate-companies.json: single-line them and only emit a YAML
+            # snippet for a slug that is a plain identifier.
+            display = one_line(c.get('display_name', c.get('normalized_name', 'unknown')))
+            lines.append(f"### {display}")
+            lines.append(f"- **Matches:** {one_line(c.get('total_matches', 0))} | "
+                         f"**Cumulative score:** {one_line(c.get('total_score', 0))}")
+            first = one_line(one_line(c.get('first_seen'))[:10]) or 'unknown'
+            last = one_line(one_line(c.get('last_seen'))[:10]) or 'unknown'
             lines.append(f"- **First seen:** {first} | **Last seen:** {last}")
-            if c.get('discovered_ats') and c.get('discovered_slug'):
-                lines.append(f"- **ATS detected:** `{c['discovered_ats']}`, slug `{c['discovered_slug']}`")
+            ats, slug = one_line(c.get('discovered_ats')), one_line(c.get('discovered_slug'))
+            if ats and is_safe_ats_id(slug) and is_safe_ats_id(ats):
+                lines.append(f"- **ATS detected:** `{ats}`, slug `{slug}`")
                 lines.append("  ```yaml")
-                lines.append(f"  - name: {c.get('display_name', '')}")
-                lines.append(f"    ats: {c['discovered_ats']}")
-                lines.append(f"    slug: {c['discovered_slug']}")
+                lines.append(f"  - name: {json.dumps(display, ensure_ascii=False)}")
+                lines.append(f"    ats: {ats}")
+                # Quoted: bare `on`, `no`, `yes`, `null` or `12345` would load
+                # as a bool / null / int, not the slug string.
+                lines.append(f"    slug: {json.dumps(slug)}")
                 lines.append("  ```")
             else:
                 lines.append(
@@ -890,7 +1008,7 @@ def write_digest(
                 )
             titles = c.get('sample_titles') or []
             if titles:
-                lines.append(f"- **Sample roles:** {'; '.join(titles[:3])}")
+                lines.append(f"- **Sample roles:** {'; '.join(one_line(t) for t in titles[:3])}")
             lines.append("")
 
     return write_new_text(digest_dir, f"{file_prefix}-{today_str}-{stamp}", "\n".join(lines))
@@ -908,6 +1026,16 @@ def _build_manual_jobs(postings: list[dict]) -> tuple[list[Job], list[dict]]:
     for p in postings:
         if not isinstance(p, dict):
             skipped.append({"entry": p, "reason": "not a JSON object"})
+            continue
+        # Validate each text field per record: `"company": 42` or `"title": null`
+        # must skip THIS record (and say why), never abort the whole batch.
+        bad_field = next(
+            (f for f in ("url", "title", "company", "location", "description")
+             if p.get(f) is not None and not isinstance(p.get(f), str)),
+            None,
+        )
+        if bad_field:
+            skipped.append({"entry": p, "reason": f"invalid {bad_field} (expected a string)"})
             continue
         url = (p.get("url") or "").strip()
         title = (p.get("title") or "").strip()
@@ -981,6 +1109,7 @@ def write_ingest_digest(
 
     lines: list[str] = []
     lines.append(f"# Manual Ingest Digest - {today_str} {stamp[:2]}:{stamp[2:4]}:{stamp[4:6]}")
+    lines.append(DIGEST_FORMAT_MARKER)
     lines.append("")
     lines.append(f"- **Postings submitted:** {len(results) + len(skipped)}")
     lines.append(f"- **Parsed and processed:** {len(results)}")
@@ -1006,23 +1135,24 @@ def write_ingest_digest(
         )
         lines.append("")
         for j in declined_hits:
-            lines.append(f"- {j.company} - {j.title}")
-            lines.append(f"  - {j.url}")
+            lines.append(f"- {one_line(j.company)} - {one_line(j.title)}")
+            lines.append(f"  - {one_line(j.url)}")
         lines.append("")
 
     if matches:
         lines.append("---")
         lines.append("")
         lines.append("## Matches")
+        lines.append(MATCH_SECTION_MARKER)
         lines.append("")
         for score, job, _, _, _ in matches:
-            lines.append(f"### {job.company} - {job.title}")
+            lines.append(f"### {one_line(job.company)} - {one_line(job.title)}")
             lines.append(f"- **Score:** {score}")
             if job.location:
-                lines.append(f"- **Location:** {job.location}")
+                lines.append(f"- **Location:** {one_line(job.location)}")
             if job.posted_at:
                 lines.append(f"- **Posted:** {job.posted_at.date().isoformat()}")
-            lines.append(f"- **URL:** {job.url}")
+            lines.append(f"- **URL:** {one_line(job.url)}")
             lines.append("")
 
     if anti_hits:
@@ -1033,9 +1163,9 @@ def write_ingest_digest(
         lines.append("These match patterns in your MCD's Anti-Target Lanes. Not recommended to tailor for these.")
         lines.append("")
         for _, job, _, reason, _ in anti_hits:
-            lines.append(f"### {job.company} - {job.title}")
-            lines.append(f"- **Reason:** {reason}")
-            lines.append(f"- **URL:** {job.url}")
+            lines.append(f"### {one_line(job.company)} - {one_line(job.title)}")
+            lines.append(f"- **Reason:** {one_line(reason)}")
+            lines.append(f"- **URL:** {one_line(job.url)}")
             lines.append("")
 
     if filtered:
@@ -1049,11 +1179,11 @@ def write_ingest_digest(
         )
         lines.append("")
         for _, job, _, _, filter_reason in filtered:
-            lines.append(f"### {job.company} - {job.title}")
-            lines.append(f"- **Rejected by:** {filter_reason}")
+            lines.append(f"### {one_line(job.company)} - {one_line(job.title)}")
+            lines.append(f"- **Rejected by:** {one_line(filter_reason)}")
             if job.location:
-                lines.append(f"- **Location:** {job.location}")
-            lines.append(f"- **URL:** {job.url}")
+                lines.append(f"- **Location:** {one_line(job.location)}")
+            lines.append(f"- **URL:** {one_line(job.url)}")
             lines.append("")
 
     if new_candidates:
@@ -1067,9 +1197,10 @@ def write_ingest_digest(
         )
         lines.append("")
         for c in new_candidates:
-            lines.append(f"- **{c.get('display_name', '')}**"
-                         + (f" (ATS detected: `{c['discovered_ats']}` slug `{c['discovered_slug']}`)"
-                            if c.get('discovered_ats') else ""))
+            ats, slug = one_line(c.get('discovered_ats')), one_line(c.get('discovered_slug'))
+            lines.append(f"- **{one_line(c.get('display_name', ''))}**"
+                         + (f" (ATS detected: `{ats}` slug `{slug}`)"
+                            if ats and is_safe_ats_id(slug) and is_safe_ats_id(ats) else ""))
         lines.append("")
 
     if skipped:
@@ -1081,9 +1212,9 @@ def write_ingest_digest(
             entry = s.get("entry")
             url = ""
             if isinstance(entry, dict):
-                url = entry.get("url") or ""
+                url = one_line(entry.get("url"))
             reason = s.get("reason", "unknown")
-            lines.append(f"- {reason}{' - ' + url if url else ''}")
+            lines.append(f"- {one_line(reason)}{' - ' + url if url else ''}")
         lines.append("")
 
     return write_new_text(digest_dir, f"ingest-{today_str}-{stamp}", "\n".join(lines))
@@ -1210,22 +1341,44 @@ def parse_digest_matches(path: Path, digest_date: date) -> list[dict]:
     results: list[dict] = []
     current_tier: str | None = None
     current_job: dict | None = None
+    # A digest that declares explicit sections (everything the current writer
+    # emits) is read by its markers only. The header marker must appear before
+    # the first `##` heading; older digests fall back to the heading deny-list.
+    explicit = False
+    for line in lines:
+        if re.match(r"^##\s+", line):
+            break
+        if line.strip() == DIGEST_FORMAT_MARKER:
+            explicit = True
+            break
+    section_name: str | None = None
+    # True only for the line directly after a `## ` heading: the one place the
+    # writer puts MATCH_SECTION_MARKER. A marker anywhere else in a section
+    # (inside a skipped-jobs list, say) does not turn that section into a match
+    # section.
+    just_after_heading = False
 
     def finalize(job: dict | None) -> None:
         if job and job.get("url") and job.get("score") is not None:
             results.append(job)
 
     for line in lines:
+        after_heading, just_after_heading = just_after_heading, False
         h2 = re.match(r"^##\s+(.+?)\s*$", line)
         if h2:
+            just_after_heading = True
             finalize(current_job)
             current_job = None
-            name = h2.group(1)
-            # Only tier sections or board_match contain actual matches
-            if name.startswith("tier_") or name == "board_match":
-                current_tier = name
-            else:
-                current_tier = None
+            section_name = h2.group(1)
+            # Explicit digests: a section is a match section only once its
+            # marker line is seen. Older digests: every section is a match
+            # section (named after its company tier) except the headings in
+            # NON_MATCH_SECTION_HEADINGS.
+            current_tier = None if explicit else (section_name if is_match_section(section_name) else None)
+            continue
+
+        if explicit and after_heading and line.strip() == MATCH_SECTION_MARKER and section_name:
+            current_tier = section_name
             continue
 
         if not current_tier:
@@ -1663,6 +1816,15 @@ def main() -> int:
     scoring = keywords.get("scoring") or {}
 
     results: list[tuple[int, Job, bool, str]] = []
+    deferred_ids: set[str] = set()   # retryable description fetch failed; judge + mark seen next run
+    description_unavailable = 0      # permanent detail failure: failed closed, not surfaced
+    posting_gone = 0                 # detail fetch said 404/410: posting no longer exists
+    timeouts = company_timeouts(companies)
+    retries = state.get(RETRY_STATE_KEY)
+    if not isinstance(retries, dict):
+        retries = {}
+    state[RETRY_STATE_KEY] = retries
+    run_iso = datetime.now(timezone.utc).isoformat()
     for job in new_jobs:
         is_anti, reason = is_anti_target(job, filters)
         if is_anti:
@@ -1675,27 +1837,46 @@ def main() -> int:
         # Some ATS list endpoints carry no job description (SmartRecruiters).
         # Fetch it only now, for jobs that already passed the title and location
         # gates, then re-run the anti-target patterns that read the description.
-        if enrich_description(job):
+        id_parts = job.id.split(":", 2)
+        if enrich_description(job, timeouts.get((id_parts[0], id_parts[1]) if len(id_parts) == 3 else ("", ""))):
             is_anti, reason = is_anti_target(job, filters)
             if is_anti:
                 results.append((0, job, False, reason))
                 continue
+        elif description_missing(job) and (job.raw or {}).get(GONE_FLAG):
+            # The ATS says the posting no longer exists (404/410): never surface
+            # it, with or without description filters.
+            logging.warning("%s: posting %r is gone (detail returned 404/410); skipping it",
+                            job.company, job.title)
+            posting_gone += 1
+            continue
+        elif description_missing(job) and filters_read_description(filters):
+            if description_fetch_pending_retry(job):
+                # The detail fetch failed in a way that may succeed next run.
+                # Without the description the anti-target patterns (clearance,
+                # certs) cannot be checked, so neither surface the job nor
+                # remember it: it stays "new" and is enriched on the next scan,
+                # but only DESCRIPTION_RETRY_LIMIT runs in a row.
+                attempts = retry_count(retries, job.id) + 1
+                if attempts < DESCRIPTION_RETRY_LIMIT:
+                    retries[job.id] = {"count": attempts, "at": run_iso}
+                    deferred_ids.add(job.id)
+                    continue
+                logging.warning("%s: description still unavailable after %d runs; surfacing %r as unverified",
+                                job.company, attempts, job.title)
+                job.raw = {**(job.raw or {}), UNVERIFIED_FLAG: True}
+            else:
+                # The detail fetch cannot succeed (posting gone, or it has no
+                # description at all). The anti-target patterns that read the
+                # description cannot run, so fail closed: do not surface it.
+                logging.warning("%s: no description available for %r; skipping it (clearance and "
+                                "certification filters cannot be checked)", job.company, job.title)
+                description_unavailable += 1
+                continue
         score = score_job(job, scoring)
         results.append((score, job, True, ""))
 
-    # Collapse regional variants: for matched rows, keep highest-scored per (company, normalized_title)
-    best: dict = {}
-    deduped: list = []
-    for tup in results:
-        _score, _job, _matched, _ = tup
-        if not _matched:
-            deduped.append(tup)
-            continue
-        key = ((_job.company or "").lower(), normalize_title(_job.title))
-        if key not in best or best[key][0] < _score:
-            best[key] = tup
-    deduped.extend(best.values())
-    results = deduped
+    results = collapse_matched_variants(results)
 
     # Candidate company tracking: aggregate board-source matches over time and
     # surface promotion suggestions with auto-detected ATS slugs. Load always so
@@ -1720,6 +1901,9 @@ def main() -> int:
         "new_jobs": len(new_jobs),
         "declined_filtered": declined_filtered,
         "repeat_decline_filtered": repeat_decline_filtered,
+        "deferred_retry": len(deferred_ids),
+        "description_unavailable": description_unavailable,
+        "posting_gone": posting_gone,
         "candidate_companies": candidates_mod.promotable_candidates(candidates_state),
     }
     out_path = write_digest(results, stats, digest_dir, dry_run=args.dry_run)
@@ -1735,7 +1919,13 @@ def main() -> int:
         # too). Otherwise long-open postings age out after SEEN_ID_MAX_AGE_DAYS
         # and come back as "new".
         now_iso = datetime.now(timezone.utc).isoformat()
-        state["seen_ids"] = refresh_seen_ids(raw_seen, fetched_ids, now_iso)
+        # Deferred jobs are left out so they come back as new and get enriched.
+        # Their retry counts persist; every other job's entry is resolved.
+        for j in new_jobs:
+            if j.id not in deferred_ids:
+                retries.pop(j.id, None)
+        state["seen_ids"] = refresh_seen_ids(
+            raw_seen, [i for i in fetched_ids if i not in deferred_ids], now_iso)
         save_state(state, state_file)
 
     return 0
