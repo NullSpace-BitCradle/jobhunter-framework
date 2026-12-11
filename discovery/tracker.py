@@ -70,10 +70,14 @@ and each changed row's before/after section, status and Files), deletes are
 staged into `<output_dir>/.tracker-txn/<txn>/`, then the tracker is saved
 carrying a `<!-- tracker-txn: <txn> -->` line in the same atomic write, and
 only then are staged files removed and the journal last. Recovery: the marker
-naming the transaction means finished; without it, rows all in their after
-state mean finished, all in their before state mean every file is put back,
-and anything else blocks without guessing. A journal is removed only when
-every file it lists is accounted for. Recovery runs under the lock at the
+naming the transaction means finished; without it, rows all in their before
+state mean every file is put back, rows all in their after state finish a
+transaction with no staged deletes left (staged files are never unlinked
+without the marker), and anything else blocks without guessing. A round-3
+journal is finished by its marker, rolled back with no marker, and blocks when
+another transaction's marker is there. A rename an interrupt may have cut
+short is settled only by finding its file, by identity, at one end. A journal
+is removed only when every file it lists is accounted for. Recovery runs under the lock at the
 start of every write (migrate_tracker included), whatever --output-dir the
 write was given (a journal recorded for another output_dir blocks, naming
 it), re-validates every journal path and file identity before touching it,
@@ -927,6 +931,15 @@ def canonical(p: Path | str) -> Path:
         return Path(os.path.abspath(p))
 
 
+def absolute(p: Path | str) -> Path:
+    """Absolute, `~`-expanded form of a path, NOT resolved. An output_dir that
+    is (or sits under) a junction or symlink keeps the name it was given, so
+    relative links (`output/Resume.pdf`) are read against that name, as the
+    user wrote them. Comparison, containment and journaling resolve their own
+    paths (path_key, resolve_contained, canonical)."""
+    return Path(os.path.abspath(os.path.expanduser(str(p))))
+
+
 def journal_dir_for(tracker_path: Path) -> Path:
     """The tracker-scoped directory that holds pending transactions' journals
     (`<tracker>.txn/`), whatever output_dir each one used."""
@@ -994,9 +1007,13 @@ class FileTxn:
     `<!-- tracker-txn: <id> -->` line (with_commit_marker) in the same atomic
     write as the row change. reconcile() settles against the tracker on disk:
     the marker naming this transaction means committed (roll forward). With
-    no such marker the rows decide: every row in its after state means
-    committed, every row in its before state means not committed (put every
-    file back), anything else is ambiguous and blocks, never a guess. Every
+    no such marker the rows decide: every row in its before state means not
+    committed (put every file back); every row in its after state finishes
+    the transaction only when no staged delete is left to unlink (a hand
+    edit can produce the after state, so staged files are never removed
+    without the marker), otherwise it blocks; anything else is ambiguous and
+    blocks, never a guess. A round-3 journal (no evidence) blocks when the
+    tracker carries another transaction's marker. Every
     path in a journal is re-validated before it is touched, and every file's
     identity (inode, size, mtime) is checked against the one planned.
     """
@@ -1013,7 +1030,8 @@ class FileTxn:
         self.evidence: list[dict] | None = evidence   # None: a round-3 journal (marker only)
         self.started = False                          # the journal has been written
         self.done: int | None = None                  # renames this process performed (None: loaded)
-        self.why = ""                                 # why reconcile() left it pending
+        self.inflight: int | None = None              # op whose rename was called but not counted
+        self.why = ""                               # why reconcile() left it pending
 
     @property
     def legacy(self) -> bool:
@@ -1182,21 +1200,31 @@ class FileTxn:
             if reason:
                 raise TrackerError(f"{src} could not be {op['kind']}d: {reason}")
             dst.parent.mkdir(parents=True, exist_ok=True)
+            # From here until `done` advances the rename may or may not have
+            # happened (an interrupt can land right after it): rollback()
+            # checks this op at both ends instead of assuming either.
+            self.inflight = self.done
             _rename_noclobber(src, dst)
             self.done += 1
+            self.inflight = None
 
     def rollback(self) -> bool:
         """Put every file back where it was. True if every file is accounted
         for at its original path (the journal is then removed); False leaves
-        the journal for recovery. An op this process never got to rename is
-        accounted for wherever its file is; after a crash nothing is known,
-        so every file must be found at one end."""
+        the journal for recovery. An op this process never called rename for
+        is accounted for wherever its file is. The op whose rename was in
+        flight is uncertain: it is settled only if its file is found, by
+        identity, still at its source or at its destination. After a crash
+        nothing is known, so every file must be found at one end."""
         ok = True
         for k in reversed(range(len(self.ops))):
             op = self.ops[k]
-            if self.done is not None and k >= self.done:
-                continue  # never renamed by this process
             src, dst = Path(op["src"]), Path(op["dst"])
+            if self.done is not None and k >= self.done:
+                if k != self.inflight:
+                    continue  # rename never called by this process
+                if self._check_end(src, op, staged=False, must_exist=True) is None:
+                    continue  # the planned file is still at its source: the rename did not happen
             if not os.path.lexists(dst):
                 if os.path.lexists(src):
                     continue  # never moved, or already put back
@@ -1283,14 +1311,40 @@ class FileTxn:
             self.why = f"cannot read the tracker: {e}"
             return "pending"
         lines = split_lines(text)
-        if commit_marker(lines) == self.id:
+        marker = commit_marker(lines)
+        if marker == self.id:
             return "pending" if self.finalize() else "finished"
         if self.evidence is None:   # a round-3 journal: the marker alone decides
+            if marker is not None:
+                # Another transaction's marker replaced this one's (a newer
+                # version wrote with a different --output-dir): it may have
+                # committed, so nothing is rolled back on a guess.
+                self.why = (f"the tracker's commit marker names transaction {marker}, not this "
+                            "older-format one, so it is unknown whether it committed; nothing was "
+                            "guessed. The journal lists every file (src = original path, dst = where "
+                            "it went): put the files where the tracker row says they are, then "
+                            "delete the transaction directory")
+                log.error("transaction %s: %s", self.id, self.why)
+                return "pending"
             return "rolled back" if self.rollback() else "pending"
         state = self._evidence_state(lines)
         if state == "post":
+            staged = [op["dst"] for op in self.ops
+                      if op["kind"] == "delete" and os.path.lexists(op["dst"])]
+            if staged:
+                # Row fields can be typed by hand; only the marker is durable
+                # evidence of a commit, so staged files are never unlinked
+                # without it.
+                self.why = ("the tracker's commit marker for this transaction is missing; its rows "
+                            "show the change, but a hand edit can do that too, so the staged files "
+                            "were kept: " + ", ".join(staged) + ". Delete them and then the journal "
+                            "if the change is wanted; otherwise move each back to its src (listed in "
+                            "the journal) and delete the journal")
+                log.error("transaction %s: %s", self.id, self.why)
+                return "pending"
             log.warning("the tracker's commit marker for transaction %s is missing, but every row "
-                        "it changed shows the change: finishing it", self.id)
+                        "it changed shows the change and it has no staged deletes: finishing it",
+                        self.id)
             return "pending" if self.finalize() else "finished"
         if state == "pre":
             return "rolled back" if self.rollback() else "pending"
@@ -2038,7 +2092,7 @@ def transition(
     them and save with the commit marker (_commit); finalize. `expect_plan`
     binds a confirmation to the exact file ops a dry run showed.
     """
-    output_dir = canonical(output_dir)
+    output_dir = absolute(output_dir)
     with tracker_lock(doc.path, lock_timeout):
         recovered = _prepare_write(doc, output_dir, dry_run)
         row = doc.get(rid)
@@ -2138,7 +2192,7 @@ def add_row(
         "Notes": notes,
     }
     section = SECTION_FOR_STATUS[st]
-    output_dir = canonical(output_dir)
+    output_dir = absolute(output_dir)
     with tracker_lock(doc.path, lock_timeout):
         _prepare_write(doc, output_dir, dry_run)
         rows = doc.rows()
@@ -2363,10 +2417,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
     args = build_parser().parse_args(argv)
     paths = resolve_paths(args.config)
-    # Canonical paths: a journal written now must still name the same files
-    # when the next command runs from another working directory.
+    # Absolute paths: a journal written now must still name the same files
+    # when the next command runs from another working directory. output_dir
+    # is not resolved, so relative links are read against the name given.
     tracker_path = canonical(args.tracker or paths.applications_file)
-    output_dir = canonical(args.output_dir or paths.output_dir)
+    output_dir = absolute(args.output_dir or paths.output_dir)
 
     try:
         if args.cmd == "find":

@@ -178,7 +178,7 @@ def plan(app_file: Path, jobs_dir: Path, output_dir: Path, text: str, *, dry_run
     """Route, check and render. With `delete_declined`, plan the legacy
     Declined deletes into a FileTxn; without it, list them in `kept`."""
     p = Plan()
-    output_dir = tracker.canonical(output_dir)
+    output_dir = tracker.absolute(output_dir)
     lines = split_lines(text)
     p.rows, p.problems = scan_lines(lines)
     print(f"Parsed {len(p.rows)} rows from tracker")
@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = tracker.resolve_paths(args.config)
     app_file = tracker.canonical(args.tracker or paths.applications_file)
     jobs_dir = (args.jd_dir or paths.jd_dir).expanduser()
-    output_dir = tracker.canonical(args.output_dir or paths.output_dir)
+    output_dir = tracker.absolute(args.output_dir or paths.output_dir)
     delete = args.delete_declined_files
 
     if not app_file.exists():

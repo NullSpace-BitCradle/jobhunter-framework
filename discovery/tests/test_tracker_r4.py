@@ -172,15 +172,19 @@ class TestMissingMarker:
         assert all((p.parent / "applied" / p.name).exists() and not p.exists() for p in files)
         assert not _leftovers(env["out"]) and not _journals(env)
 
-    def test_stripped_marker_rolls_a_committed_delete_forward(self, env):
+    def test_stripped_marker_keeps_staged_deletes_and_blocks(self, env):
+        # Round 5 (Sol R2): row fields can be typed by hand, so without the
+        # marker staged files are never unlinked; the write blocks instead.
         row, files = _queued_with_files(env)
         _crash(env, "after", "transition", row.id, "withdrew")
         _strip_marker(env)
-        assert _add(env, "Next") == 0
+        staged = [p for p in _leftovers(env["out"]) if ".tracker-txn" in p.parts]
+        assert len(staged) == len(files)
+        assert _add(env, "Next") == 2
         acme = _acme(env)
         assert acme.section == "Declined" and "[resume]" not in acme.files
-        assert not any(p.exists() for p in files)
-        assert not _leftovers(env["out"]) and not _journals(env)
+        assert all(p.exists() for p in staged)
+        assert len(_journals(env)) == 1
 
     def test_stripped_marker_and_edited_row_blocks(self, env, capsys):
         row, files = _queued_with_files(env)
