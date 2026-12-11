@@ -1,5 +1,7 @@
 # Upstream resume date binding
 
+> **Applied upstream** in ats-resume-agent v1.3.3 (PR #17) and pinned here since then. This page is kept as the record of what the change does; nothing below needs applying.
+
 This patch targets `tools/validate.ts` from ats-resume-agent `v1.3.0` (`94b45005e19c6cf35ab09aaee872113708078600`), the revision pinned by jobhunter-framework. It is not applied here: `tools/validate.ts` is vendored and `bun tools/sync-ats.ts check` fails on any local edit. Send it upstream, then `bun tools/sync-ats.ts pull <ats checkout> --ref <tag>`.
 
 ## What it changes
