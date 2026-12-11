@@ -1225,6 +1225,13 @@ class FileTxn:
                     continue  # rename never called by this process
                 if self._check_end(src, op, staged=False, must_exist=True) is None:
                     continue  # the planned file is still at its source: the rename did not happen
+                if not os.path.lexists(dst) or self._check_end(
+                        dst, op, staged=op["kind"] == "delete", must_exist=True):
+                    ok = False
+                    self.why = (f"{src}: an interrupted rename left the planned file at neither "
+                                f"{src} nor {dst}")
+                    log.error("cannot account for %s by identity at either end", src)
+                    continue
             if not os.path.lexists(dst):
                 if os.path.lexists(src):
                     continue  # never moved, or already put back
