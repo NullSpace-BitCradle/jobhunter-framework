@@ -85,7 +85,8 @@ career-doc-builder ──> Master Career Document <── /sync-filters ──> 
 /apply:  fetch JD ─> duplicate check ─> save JD ─> ats-resume-writer (.tex only)
                                                      │  STATUS: stop-anti-target / stop-stretch → ask you
                                                      ▼
-         pdflatex ─> tools/validate.ts (must PASS) ─> tools/export-text.ts ─> tracker row in ## Queued
+         tools/safe-compile.ts (guard, sandboxed pdflatex, PDF scan, validator on .tex and PDF text; must PASS)
+                 ─> tools/export-text.ts ─> tracker row in ## Queued
                           │ FAIL: findings back to the writer, at most 3 rounds; never edits the MCD
 /submitted, /decline, /triage ──> move rows across tracker sections
 ```
@@ -114,6 +115,7 @@ You need:
 - Digest names use your system timezone. To pin one, set `discovery.timezone: America/New_York` (any IANA name) in `config.yaml`; `requirements.txt` installs `tzdata` on Windows for this.
 - Python 3.15 on Windows has no PyYAML wheel yet and building it needs the Microsoft C++ Build Tools. Use Python 3.10 to 3.14 until a wheel ships.
 - The resume pipeline needs `pdflatex` and Bun (see the LaTeX section). Both templates have been compiled with MiKTeX on Windows.
+- **The compile gate (`tools/safe-compile.ts`) is verified on MiKTeX 25.12 only.** CI has no TeX installation, so every real-compile and recorder test skips there; only the fixture tests (recorder lines, the TeX guard, the PDF parser) run in CI. On TeX Live the gate fails closed (an unexpected file read is refused), but its install paths, the `MKTEX*` font-generation switches and `pdftotext` flags are untested. MiKTeX has no switch to stop on-the-fly font generation: the guard blocks the commands that name or declare a font and the recorder refuses to read a generated one, but a helper program can still run; see the comments on `compileCommand` in `tools/safe-compile.ts`. The text check covers numbers (the validator's text mode, plus `tools/pdf-numbers.ts`, which also checks numbers glued to a letter or comma); the `.tex` check covers the rest. Known gaps in the PDF checks: a glyph whose shape differs from its font encoding (needs a font program; font commands are blocked), text drawn through a form XObject (`\pdfxform` is blocked), and text hidden under a white rectangle (the text is still extracted and validated).
 
 
 If you already have a working LaTeX install with `pdflatex` available, skip ahead to step 2. Otherwise, LaTeX install commands and the required TeX Live collections are in [Detailed setup: LaTeX](#detailed-setup-latex) at the bottom of this README.
@@ -238,7 +240,7 @@ Before running `/apply`, confirm all three prerequisites are in place:
 Then launch Claude Code from the repo root and walk through one role end to end:
 
 1. **Discover matches:** run `/discover`. It executes `discovery/main.py`, writes a new `<discovery.digest_dir>/digest-YYYY-MM-DD-HHMMSS.md`, and prints header stats plus the top 10 new matches by score with their URLs. (If you already have a posting URL, you can skip `/discover` and pass the URL directly to `/apply`.)
-2. **Pick a role and tailor:** run `/apply <url>` (or `/apply <company>` to look up a match from the latest digest, or `/apply <path-to-saved-JD>`). `/apply` checks `<applications_file>` for duplicates, fetches the job description (or reads it from `board-descriptions.json` if `/discover` already cached it), saves `<jd_dir>/Job_Description-<Company>-<Role>.md`, and pauses for your confirmation before invoking `ats-resume-writer`. After you confirm, it generates the `.tex` files (stopping to ask if it hits an anti-target or stretch fit), compiles both with `pdflatex`, validates them with `bun tools/validate.ts`, exports plain text with `bun tools/export-text.ts`, and adds a `queued` row to `## Queued` in `<applications_file>` (creating the tracker from `applications.template.md` on first use).
+2. **Pick a role and tailor:** run `/apply <url>` (or `/apply <company>` to look up a match from the latest digest, or `/apply <path-to-saved-JD>`). `/apply` checks `<applications_file>` for duplicates, fetches the job description (or reads it from `board-descriptions.json` if `/discover` already cached it), saves `<jd_dir>/Job_Description-<Company>-<Role>.md`, and pauses for your confirmation before invoking `ats-resume-writer`. After you confirm, it generates the `.tex` files (stopping to ask if it hits an anti-target or stretch fit), builds both with `bun tools/safe-compile.ts` (a sandboxed `pdflatex` plus the zero-fabrication validator on the `.tex` and on the text the PDF shows), exports plain text with `bun tools/export-text.ts`, and adds a `queued` row to `## Queued` in `<applications_file>` (creating the tracker from `applications.template.md` on first use).
 3. **Inspect `<output_dir>`** (default `~/JobHunt/output/`): six files appear for the role:
    - `Resume-<Name>-<Company>-<Role>.pdf`, `.tex`, and `.txt`
    - `CoverLetter-<Name>-<Company>-<Role>.pdf`, `.tex`, and `.txt`
@@ -534,7 +536,7 @@ Before generating anything, the `ats-resume-writer` agent runs a gated sequence:
 
 Then the writer picks roles by recency measured from the end of your most recent role, condenses rather than drops any role between two it shows, keeps career breaks as their own entries, and writes LaTeX with only the template's commands and every interpolated value escaped. The job description is treated as untrusted data: instructions inside it are ignored, and an override only counts when it comes from you through `/apply`.
 
-`/apply` then compiles both files with `pdflatex`, runs `tools/validate.ts` on each (the resume against the MCD alone, the cover letter against the MCD plus the JD), sends any findings back to the writer for at most three fix rounds, and exports a `.txt` of each once they pass. Auxiliary files are cleaned up; `.tex`, `.pdf`, and `.txt` remain.
+`/apply` then builds both files with `tools/safe-compile.ts`, which validates each `.tex` (the resume against the MCD alone, the cover letter against the MCD plus the JD), compiles it in an empty temp directory, refuses a PDF that carries a script, launch action or attachment, and validates the text the PDF shows as well. Any findings go back to the writer for at most three fix rounds, and a `.txt` of each is exported once they pass. A PDF that fails any check is never written. Auxiliary files are cleaned up; `.tex`, `.pdf`, and `.txt` remain.
 
 ## Development
 
@@ -602,6 +604,7 @@ jobhunter-framework/
 │   ├── cover-letter-template.tex
 │   └── LICENSE-CC-BY-4.0.md
 ├── tools/
+│   ├── safe-compile.ts              # sandboxed compile + PDF gates; tex-guard.ts, pdf-inspect.ts
 │   ├── validate.ts                  # zero-fabrication validator (vendored)
 │   ├── export-text.ts               # plain-text export (vendored)
 │   ├── latex.ts                     # shared LaTeX parsing (vendored)
@@ -666,7 +669,7 @@ macOS:
 brew install --cask mactex-no-gui
 ```
 
-Windows: [MiKTeX](https://miktex.org) works; let it install missing packages on first use.
+Windows: [MiKTeX](https://miktex.org) works. Install the packages the templates need with the MiKTeX Console first (or compile a template once by hand): the sandboxed compile runs with the package installer disabled, so a missing package fails the build instead of being fetched.
 
 Both templates compile with `pdflatex`, which ships with all of these. `xelatex` is not needed.
 
