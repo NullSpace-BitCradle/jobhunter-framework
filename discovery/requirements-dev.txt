@@ -3,4 +3,4 @@
 # this one; do not hand-edit the pins.
 -r requirements.txt
 pytest>=9.2.0,<10
-ruff>=0.17.7,<0.18
+ruff>=0.17.8,<0.18
